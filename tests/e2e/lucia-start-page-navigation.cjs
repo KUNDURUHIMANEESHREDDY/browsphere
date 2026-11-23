@@ -38,6 +38,7 @@ async function main() {
   }
   try {
     await command('Runtime.enable');
+    for (let i = 0; i < 40 && !await evaluate('Boolean(window.aetherBridge?.isNative && window.browsphereApp)'); i++) await sleep(150);
     assert.equal(await evaluate('window.aetherBridge?.isNative'), true);
     const intent = await evaluate("window.__TAURI__.core.invoke('route_lucia_intent',{message:'open youtube'})");
     assert.equal(intent?.mode, 'browser_task', 'Explicit navigation should not depend on intent model');
@@ -58,15 +59,24 @@ async function main() {
     }
     await evaluate("window.browsphereApp.newTab('browsphere://start')");
     await sleep(350);
-    const output = await evaluate("(async()=>{window.__luciaStartEvents=[];window.__luciaStartUnlisten=await window.__TAURI__.event.listen('agent:run_status',ev=>window.__luciaStartEvents.push(ev.payload));return await window.aetherBridge.startLuciaSpecialistTask('open youtube','browsphere://start','New Tab')})()");
-    assert.ok(output, 'Lucia task did not start');
+    const source = await evaluate('window.browsphereApp.activeTab().id');
+    await evaluate(`(async()=>{
+      window.__taskEvents = [];
+      await window.__TAURI__.event.listen('agent:run_status', e => window.__taskEvents.push(e.payload));
+      document.getElementById('newTabChatInput').value = 'open youtube';
+      document.querySelector('[data-action="nt-run-agent"]').click();
+    })()`);
     let outcome;
-    for (let i=0; i<30; i++) {
-      await sleep(900);
-      const results = await evaluate('window.__luciaStartEvents');
-      outcome = results.find(x => x.run_id === output);
+    for (let i=0; i<40; i++) {
+      await sleep(750);
+      outcome = await evaluate("window.__taskEvents.find(e=>e.status==='completed')");
       if (outcome) break;
     }
+    assert.equal(outcome?.status, 'completed');
+    assert.equal(await evaluate('window.browsphereApp.activeTab().id'), source);
+    assert.equal(await evaluate('window.browsphereApp.activeTab().url'), 'browsphere://start');
+    await evaluate(`document.querySelector('[data-action="switch-tab"][data-tab-id^="lucia-"]').click()`);
+    await sleep(400);
     const state = await evaluate("({tab:window.browsphereApp.activeTab(),address:document.getElementById('omnibarInput')?.value,native:window.aetherBridge.isNative})");
     const snapshot = await evaluate("window.__TAURI__.core.invoke('capture_live_snapshot')");
     console.log('LUCIA_START_PAGE_RESULT',JSON.stringify({status:outcome?.status,state,observedUrl:snapshot?.origin,observedTitle:snapshot?.title}));

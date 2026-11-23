@@ -313,6 +313,7 @@ pub async fn run_react_loop(
     downloads: Arc<DownloadManager>,
     db: Arc<Mutex<BrowserDatabase>>,
     webview_label: String,
+    tab_id: String,
     active_url: Arc<Mutex<String>>,
     pending_snapshots: Arc<Mutex<HashMap<Uuid, oneshot::Sender<DomSnapshot>>>>,
     pending_action_results: Arc<Mutex<HashMap<Uuid, oneshot::Sender<ActionResult>>>>,
@@ -488,6 +489,9 @@ pub async fn run_react_loop(
         if let Some(live) =
             request_live_dom_snapshot(&app, &webview_label, &pending_snapshots, 1800).await
         {
+            if live.origin != snapshot.origin && (live.origin.starts_with("https://") || live.origin.starts_with("http://")) {
+                let _ = app.emit("browser:page-loaded", serde_json::json!({"tabId": tab_id, "url": live.origin}));
+            }
             snapshot = live;
             orchestrator.observe(&snapshot);
             freshly_observed = true;
@@ -523,7 +527,11 @@ pub async fn run_react_loop(
             title = snapshot.title,
             history = recent_outcomes.join(" | "),
             excerpt = safe_excerpt,
-            nodes = serde_json::to_string(&snapshot.interactive_nodes).unwrap_or_default()
+            nodes = serde_json::to_string(&snapshot.interactive_nodes.iter()
+                .map(|node| serde_json::json!({"node_id": node.node_id, "tag": node.tag,
+                    "role": node.role, "label": node.label, "is_sensitive": node.is_sensitive,
+                    "is_submit": node.is_submit}))
+                .collect::<Vec<_>>()).unwrap_or_default()
         );
 
         // The verification specialist is read-only. It always requests the
@@ -779,6 +787,12 @@ pub async fn run_react_loop(
                         _ => Ok(()),
                     };
                     if post_result.is_ok() {
+                        if matches!(action, BrowserAction::Navigate { .. }) {
+                            // A readable destination can precede WebView2's Finished event.
+                            let _ = app.emit("browser:page-loaded", serde_json::json!({
+                                "tabId": tab_id, "url": after.origin
+                            }));
+                        }
                         snapshot = after;
                         orchestrator.observe(&snapshot);
                         break;

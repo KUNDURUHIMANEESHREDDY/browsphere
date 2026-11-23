@@ -1348,6 +1348,7 @@
         }
         saveBrowserSession();
         if (tab.id === activeTabId) renderActiveTab(true);
+        else { renderSidebarSection(); renderSeparateTabStrip(); }
       }
 
       function navigateToUrl(rawInput) {
@@ -4554,15 +4555,20 @@
               typeof window.aetherBridge.startLuciaSpecialistTask !== 'function') {
             throw new Error('Run Task needs the Browsphere desktop app.');
           }
-          var active = getActiveTab();
+          var taskTabId = 'lucia-' + crypto.randomUUID();
+          tabs.push({id: taskTabId, group: 'Lucia', history: ['about:blank'],
+            historyIndex: 0, privateContext: isPrivateMode});
+          renderSidebarSection();
+          renderSeparateTabStrip();
           var runId = await window.aetherBridge.startLuciaSpecialistTask(
-            text, active.history[active.historyIndex], getPageData(active.history[active.historyIndex]).title
+            text, 'about:blank', 'Lucia', taskTabId
           );
           thread.agentTask.runId = runId;
           flushLuciaAgentEvents();
           showHudToast('Lucia specialist agents started');
         } catch (err) {
           thread.pending = false;
+          if (taskTabId && tabs.some(t => t.id === taskTabId)) closeTab(taskTabId);
           thread.agentTask = null;
           thread.messages.push({role:'assistant',content:'Could not start the task: ' + String(err),error:true});
           renderActiveTab();
