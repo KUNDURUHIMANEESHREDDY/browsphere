@@ -4357,6 +4357,9 @@
             }).join('') + '</div>' +
             '<div class="main-chat-agent-footer"><span>' + (task.actions || 0) +
             ' browser steps · ' + (task.evidence || 0) + ' observed sources</span>' +
+            (task.tabId && tabs.some(tab => tab.id === task.tabId) ?
+              '<button type="button" class="main-chat-task-btn" data-action="switch-tab" data-tab-id="' +
+                esc(task.tabId) + '">View task tab</button>' : '') +
             (task.status === 'Running' ? '<button type="button" class="main-chat-task-stop" data-action="nt-task-stop">Stop task</button>' : '') +
             '</div>' +
             (task.verificationReport?.findings?.length ?
@@ -4558,8 +4561,8 @@
           var taskTabId = 'lucia-' + crypto.randomUUID();
           tabs.push({id: taskTabId, group: 'Lucia', history: ['about:blank'],
             historyIndex: 0, privateContext: isPrivateMode});
-          renderSidebarSection();
-          renderSeparateTabStrip();
+          thread.agentTask.tabId = taskTabId;
+          renderActiveTab();
           var runId = await window.aetherBridge.startLuciaSpecialistTask(
             text, 'about:blank', 'Lucia', taskTabId
           );

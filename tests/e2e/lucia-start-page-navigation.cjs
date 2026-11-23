@@ -75,7 +75,14 @@ async function main() {
     assert.equal(outcome?.status, 'completed');
     assert.equal(await evaluate('window.browsphereApp.activeTab().id'), source);
     assert.equal(await evaluate('window.browsphereApp.activeTab().url'), 'browsphere://start');
-    await evaluate(`document.querySelector('[data-action="switch-tab"][data-tab-id^="lucia-"]').click()`);
+    const assigned = await evaluate(`(() => {
+      const button = document.querySelector('.main-chat-agent-progress button[data-action="switch-tab"]');
+      if (button?.textContent !== 'View task tab') throw Error('Missing task tab button');
+      button.click();
+      return button.dataset.tabId;
+    })()`);
+    assert.match(assigned, /^lucia-/);
+    assert.equal(await evaluate('window.browsphereApp.activeTab().id'), assigned);
     await sleep(400);
     const state = await evaluate("({tab:window.browsphereApp.activeTab(),address:document.getElementById('omnibarInput')?.value,native:window.aetherBridge.isNative})");
     const snapshot = await evaluate("window.__TAURI__.core.invoke('capture_live_snapshot')");
