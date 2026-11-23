@@ -38,6 +38,7 @@ async function main() {
   }
   try {
     await command('Runtime.enable');
+    for (let i = 0; i < 40 && !await evaluate('Boolean(window.aetherBridge?.isNative && window.browsphereApp)'); i++) await sleep(150);
     assert.equal(await evaluate('window.aetherBridge?.isNative'), true);
     const intent = await evaluate("window.__TAURI__.core.invoke('route_lucia_intent',{message:'open youtube'})");
     assert.equal(intent?.mode, 'browser_task', 'Explicit navigation should not depend on intent model');

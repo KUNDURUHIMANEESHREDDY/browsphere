@@ -2360,7 +2360,7 @@ async fn start_agent_run(
         open_or_navigate_tab(
             app.clone(),
             app.state::<Arc<AppState>>(),
-            tab_id,
+            tab_id.clone(),
             "about:blank".into(),
             Some(bounds),
             Some(private_mode),
@@ -2462,6 +2462,7 @@ async fn start_agent_run(
             downloads_arc,
             db_arc,
             active_webview_label,
+            tab_id,
             active_url_arc,
             snapshots_arc,
             action_results_arc,

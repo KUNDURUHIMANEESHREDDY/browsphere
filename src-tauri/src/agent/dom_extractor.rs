@@ -123,7 +123,8 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
   }}
 
   const nodes = [];
-  let counter = 1;
+  // Keep identities when a dynamic page inserts, reorders, or clones controls.
+  const handles = window.__browsphereDomHandles ||= {{ ids: new WeakMap(), next: 1 }};
   const vw = window.innerWidth || 1280;
   const vh = window.innerHeight || 800;
 
@@ -133,9 +134,12 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
     let current = walker.nextNode();
     while (current && nodes.length < MAX_NODES) {{
       if (isVisible(current) && isInteractive(current)) {{
-        let nodeId = current.getAttribute("data-aether-id");
+        let nodeId = handles.ids.get(current);
         if (!nodeId) {{
-          nodeId = "n_" + counter++;
+          nodeId = "n_" + handles.next++;
+          handles.ids.set(current, nodeId);
+        }}
+        if (current.getAttribute("data-aether-id") !== nodeId) {{
           try {{ current.setAttribute("data-aether-id", nodeId); }} catch (_) {{}}
         }}
         const rect = current.getBoundingClientRect();
