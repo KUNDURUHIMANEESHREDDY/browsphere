@@ -954,6 +954,18 @@ async fn open_or_navigate_tab(
     bounds: Option<TabBounds>,
     is_private: Option<bool>,
 ) -> Result<(), String> {
+    navigate_child_tab(app, state, tab_id, url, bounds, is_private, false).await
+}
+
+async fn navigate_child_tab(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+    tab_id: String,
+    url: String,
+    bounds: Option<TabBounds>,
+    is_private: Option<bool>,
+    background: bool,
+) -> Result<(), String> {
     let parsed = url::Url::parse(&url).map_err(|e| format!("Invalid URL: {e}"))?;
     if !state.itp.allow_navigation(&parsed) {
         let host = parsed.host_str().unwrap_or("unknown").to_string();
@@ -970,11 +982,13 @@ async fn open_or_navigate_tab(
     }
 
     let target = parsed.to_string();
-    *state.tabs.active_tab_id.lock().await = tab_id.clone();
-    *state.tabs.active_url.lock().await = target.clone();
+    if !background {
+        *state.tabs.active_tab_id.lock().await = tab_id.clone();
+        *state.tabs.active_url.lock().await = target.clone();
+    }
 
     let effective_bounds = if let Some(b) = bounds {
-        *state.tabs.bounds.lock().await = b.clone();
+        if !background { *state.tabs.bounds.lock().await = b.clone(); }
         b
     } else {
         state.tabs.bounds.lock().await.clone()
@@ -992,7 +1006,7 @@ async fn open_or_navigate_tab(
         map.insert(tab_id.clone(), label.clone());
     }
 
-    hide_other_tab_webviews(&app, &state.tabs, &label).await;
+    if !background { hide_other_tab_webviews(&app, &state.tabs, &label).await; }
 
     if let Some(existing) = app.get_webview(&label) {
         state.perception.invalidate(&label);
@@ -2176,7 +2190,7 @@ async fn replay_workflow_macro(
         snap.origin = format!("https://{}", wf.origin_host);
     }
 
-    start_agent_run(app, state, wf.goal_display, snap, allowed_domains, Some(20), Some(false), Some(false), Some(false)).await
+    start_agent_run(app, state, wf.goal_display, snap, allowed_domains, Some(20), Some(false), Some(false), Some(false), None).await
 }
 
 #[tauri::command]
@@ -2340,13 +2354,20 @@ async fn start_agent_run(
     allow_learning: Option<bool>,
     is_private: Option<bool>,
     voice_mode: Option<bool>,
+    task_tab_id: Option<String>,
 ) -> Result<Uuid, String> {
     let private_mode = is_private.unwrap_or(false);
     let memory_enabled = allow_learning.unwrap_or(false) && !private_mode;
 
-    let tab_id = state.tabs.active_tab_id.lock().await.clone();
+    let background = task_tab_id.is_some();
+    let tab_id = match task_tab_id {
+        Some(id) if id.strip_prefix("lucia-").and_then(|v| Uuid::parse_str(v).ok()).is_some() => id,
+        Some(_) => return Err("Invalid task tab ID".into()),
+        None => state.tabs.active_tab_id.lock().await.clone(),
+    };
     let agent_label = TabManagerState::sanitize_label(&tab_id);
     let child = app.get_webview(&agent_label);
+    if background && child.is_some() { return Err("Task tab already exists".into()); }
     let on_start_page = state.tabs.active_url.lock().await.starts_with("browsphere://");
     let snapshot = if on_start_page || child.is_none() {
         // Start with an empty document. The first real destination, including a
@@ -2357,13 +2378,14 @@ async fn start_agent_run(
         }
         let mut bounds = state.tabs.bounds.lock().await.clone();
         bounds.hidden = true;
-        open_or_navigate_tab(
+        navigate_child_tab(
             app.clone(),
             app.state::<Arc<AppState>>(),
             tab_id.clone(),
             "about:blank".into(),
             Some(bounds),
             Some(private_mode),
+            background,
         ).await?;
         DomSnapshot {
             origin: "about:blank".into(),
@@ -2437,7 +2459,7 @@ async fn start_agent_run(
     let downloads_arc = state.downloads.clone();
     let db_arc = state.db.clone();
     let active_webview_label = agent_label;
-    let active_url_arc = state.tabs.active_url.clone();
+    let active_url_arc = if background { Arc::new(Mutex::new("about:blank".into())) } else { state.tabs.active_url.clone() };
     let snapshots_arc = state.pending_snapshots.clone();
     let action_results_arc = state.pending_action_results.clone();
     let app_for_loop = app.clone();

@@ -342,10 +342,10 @@
       return invoke('route_lucia_intent', { message });
     },
 
-    async startLuciaSpecialistTask(goal, currentUrl, pageTitle) {
+    async startLuciaSpecialistTask(goal, currentUrl, pageTitle, taskTabId = null) {
       if (!invoke) throw new Error('Specialist tasks require the Browsphere Windows application');
       let snapshot = null;
-      try { snapshot = await invoke('capture_live_snapshot'); } catch (_) {}
+      if (!taskTabId) { try { snapshot = await invoke('capture_live_snapshot'); } catch (_) {} }
       if (!snapshot) {
         snapshot = {
           origin: currentUrl || 'browsphere://start',
@@ -355,7 +355,7 @@
         };
       }
       return invoke('start_agent_run', {
-        goal,
+        taskTabId, goal,
         snapshot,
         allowedDomains: [],
         maxSteps: 26,
@@ -816,6 +816,7 @@
       // A Lucia action may create/navigate a native child without going
       // through onNavigate(). Make that tab visible and keep geometry in sync
       // before the browser shell updates its URL and history.
+      if (detail.tabId && /^https?:\/\//i.test(detail.url || '')) loadedExternalTabs.add(detail.tabId);
       if (detail.tabId === currentTabId && /^https?:\/\//i.test(detail.url || '')) {
         currentTabIsExternal = true;
         loadedExternalTabs.add(detail.tabId);
