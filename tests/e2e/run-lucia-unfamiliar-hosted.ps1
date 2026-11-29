@@ -23,8 +23,6 @@ if(-not $ExecutablePath){$ExecutablePath=Join-Path $root 'target\release\browsph
 if(-not (Test-Path $ExecutablePath)){throw "Missing native executable: $ExecutablePath"}
 $ExecutablePath=(Resolve-Path -LiteralPath $ExecutablePath).Path
 $workingDirectory=(Split-Path -Parent $ExecutablePath)
-$policyPath='HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
-$policyName=[IO.Path]::GetFileName($ExecutablePath)
 $priorEnvironment=@{}
 foreach($name in @('APPDATA','LOCALAPPDATA','WEBVIEW2_USER_DATA_FOLDER','WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','BROWSPHERE_E2E_CDP','LUCIA_CDP_PORT','LUCIA_TEST_GOAL','LUCIA_EXPECTED_HOSTS','LUCIA_EXPECTED_SOURCE_URL','LUCIA_EXPECTED_EVIDENCE_TERMS','LUCIA_TEST_ACTION_MODEL','LUCIA_TEST_SUPERVISOR_MODEL','LUCIA_REQUIRE_RECOVERY','LUCIA_TEST_ATTEMPT_TIMEOUT_MS','LUCIA_TEST_RESEARCH_DIAGNOSTIC')){
     $priorEnvironment[$name]=[Environment]::GetEnvironmentVariable($name,'Process')
@@ -52,16 +50,23 @@ $records=[System.Collections.Generic.List[object]]::new()
 function Save-InterimReport {
   $passedCount=@($records | Where-Object {$_.passed}).Count
   $resourceBlocked=@($records | Where-Object {$_.final_status -eq 'resource_blocked'}).Count
+  $admissionFailedCount=@($records | Where-Object {$_.final_status -eq 'admission_failed'}).Count
+  $uiLaunchFailedCount=@($records | Where-Object {$_.final_status -eq 'ui_launch_failed'}).Count
+  $harnessFailedCount=@($records | Where-Object {$_.final_status -eq 'harness_failed'}).Count
+  $executed=$records.Count-$resourceBlocked-$admissionFailedCount-$uiLaunchFailedCount-$harnessFailedCount
   $report=[ordered]@{
     generated_utc=(Get-Date).ToUniversalTime().ToString('o')
     branch=(git -C $root rev-parse --abbrev-ref HEAD)
     commit=(git -C $root rev-parse --short HEAD)
     requested=($cases.Count*$Repetitions)
     total=$records.Count
-    executed=($records.Count-$resourceBlocked)
+    executed=$executed
     resource_blocked=$resourceBlocked
+    admission_failed=$admissionFailedCount
+    ui_launch_failed=$uiLaunchFailedCount
+    harness_failed=$harnessFailedCount
     passed=$passedCount
-    failed=($records.Count-$resourceBlocked-$passedCount)
+    failed=($executed-$passedCount)
     all_passed=($records.Count -eq ($cases.Count*$Repetitions) -and
       $passedCount -eq $records.Count -and $resourceBlocked -eq 0)
     qualification='Incomplete or timed-out attempts are never successful. Only independently evidence-checked genuine-model browser tasks pass.'
@@ -96,7 +101,6 @@ foreach($case in $cases){
     New-Item -ItemType Directory -Force (Join-Path $profile 'Roaming'),(Join-Path $profile 'Local'),(Join-Path $profile 'WebView2') | Out-Null
     $started=Get-Date
     $app=$null
-    $createdPolicy=$false
     $exitCode=-1
     $inference=@()
     $memorySample=$null
@@ -106,7 +110,10 @@ foreach($case in $cases){
       $env:LOCALAPPDATA=Join-Path $profile 'Local'
       $env:WEBVIEW2_USER_DATA_FOLDER=Join-Path $profile 'WebView2'
       $env:BROWSPHERE_E2E_CDP='1'
-      $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=$port --remote-allow-origins=*"
+      # Programmatic Tauri/WebView2 configuration is authoritative in E2E mode.
+      # Remove any inherited environment override so every WebView in the shared
+      # environment receives one consistent browser-argument set.
+      Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
       $env:LUCIA_CDP_PORT="$port"
       $env:LUCIA_TEST_GOAL=$case.goal
       $env:LUCIA_EXPECTED_HOSTS=$case.hosts
@@ -117,14 +124,6 @@ foreach($case in $cases){
       $env:LUCIA_REQUIRE_RECOVERY=if($RequireRecovery){'1'}else{'0'}
       $env:LUCIA_TEST_ATTEMPT_TIMEOUT_MS="$($AttemptBudgetSeconds*1000)"
       $env:LUCIA_TEST_RESEARCH_DIAGNOSTIC='1'
-      # An elevated hosted runner needs a per-executable WebView2 CDP policy.
-      # Create only if absent; never overwrite an administrator's existing rule.
-      New-Item -Path $policyPath -Force | Out-Null
-      if($null -ne (Get-ItemProperty -Path $policyPath -Name $policyName -ErrorAction SilentlyContinue)){
-          throw 'Refusing to replace existing WebView2 debugging policy'
-      }
-      New-ItemProperty -Path $policyPath -Name $policyName -PropertyType String -Value $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS | Out-Null
-      $createdPolicy=$true
       $app=Start-Process -FilePath $ExecutablePath -WorkingDirectory $workingDirectory -PassThru
       $ready=$false
       for($i=0;$i -lt 85;$i++){
@@ -174,7 +173,6 @@ foreach($case in $cases){
           } catch { }
         }
       }
-      if($createdPolicy){Remove-ItemProperty -Path $policyPath -Name $policyName -ErrorAction SilentlyContinue}
       foreach($name in 'APPDATA','LOCALAPPDATA','WEBVIEW2_USER_DATA_FOLDER','WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','BROWSPHERE_E2E_CDP','LUCIA_CDP_PORT','LUCIA_TEST_GOAL','LUCIA_EXPECTED_HOSTS','LUCIA_EXPECTED_SOURCE_URL','LUCIA_EXPECTED_EVIDENCE_TERMS','LUCIA_TEST_ACTION_MODEL','LUCIA_TEST_SUPERVISOR_MODEL','LUCIA_REQUIRE_RECOVERY','LUCIA_TEST_ATTEMPT_TIMEOUT_MS','LUCIA_TEST_RESEARCH_DIAGNOSTIC'){
         [Environment]::SetEnvironmentVariable($name,$priorEnvironment[$name],'Process')
       }
@@ -185,12 +183,15 @@ foreach($case in $cases){
     $resultLine=@($raw -split "\r?\n" | Where-Object {$_ -match '^ORCHESTRATOR_RESULT '}) | Select-Object -Last 1
     $result=$null
     if($resultLine){try{$result=($resultLine -replace '^ORCHESTRATOR_RESULT ','') | ConvertFrom-Json}catch{}}
+    $admissionFailed=(!$result) -and ($raw -match 'ADMISSION_DIAGNOSTIC|Native task admission rejected')
+    $uiLaunchFailed=(!$result) -and (!$admissionFailed) -and ($raw -match 'No native task ID')
+    $harnessFailed=(!$result) -and (!$admissionFailed) -and (!$uiLaunchFailed)
     $passed=$exitCode -eq 0 -and $null -ne $result -and $result.passed -eq $true -and $result.status -eq 'completed' -and
         $result.genuineModelUsed -eq $true -and $result.genuineResearchSelections -ge 1
     $record=[ordered]@{
       case=$case.name; run=$run; passed=$passed; exit_code=$exitCode
       seconds=[math]::Round(((Get-Date)-$started).TotalSeconds,1)
-      final_status=if($result){$result.status}else{'no verified result'}
+      final_status=if($result){$result.status}elseif($admissionFailed){'admission_failed'}elseif($uiLaunchFailed){'ui_launch_failed'}elseif($harnessFailed){'harness_failed'}else{'unknown_failure'}
       actions=if($result){$result.actions}else{0}
 
       # Only quantitative model diagnostics, never the user goal or raw DOM.
@@ -216,7 +217,10 @@ foreach($case in $cases){
 }
 $passedCount=@($records | Where-Object {$_.passed}).Count
 $resourceBlocked=@($records | Where-Object {$_.final_status -eq 'resource_blocked'}).Count
-$executed=$records.Count-$resourceBlocked
+$admissionFailedCount=@($records | Where-Object {$_.final_status -eq 'admission_failed'}).Count
+$uiLaunchFailedCount=@($records | Where-Object {$_.final_status -eq 'ui_launch_failed'}).Count
+$harnessFailedCount=@($records | Where-Object {$_.final_status -eq 'harness_failed'}).Count
+$executed=$records.Count-$resourceBlocked-$admissionFailedCount-$uiLaunchFailedCount-$harnessFailedCount
 $failed=$executed-$passedCount
 # Report observed end-to-end duration and native action model deadlines
 # separately. Ollama counters only exist for completed HTTP responses;
@@ -244,6 +248,7 @@ $report=[ordered]@{
   branch=(git -C $root rev-parse --abbrev-ref HEAD)
   commit=(git -C $root rev-parse --short HEAD)
   total=$records.Count;executed=$executed;resource_blocked=$resourceBlocked
+  admission_failed=$admissionFailedCount;ui_launch_failed=$uiLaunchFailedCount;harness_failed=$harnessFailedCount
   passed=$passedCount;failed=$failed
   all_passed=($passedCount -eq $records.Count -and $resourceBlocked -eq 0)
   latency_summary=[ordered]@{
@@ -253,7 +258,7 @@ $report=[ordered]@{
     native_action_timeout_events=$actionTimeouts
     scope='Ephemeral hosted Windows real-model tasks only; memory is a single end-of-run owned-process snapshot, not peak. Six attempts cannot establish release-grade p99.'
   }
-  qualification='Resource-blocked attempts never reached task execution; they do not count as passed or failed model-driven trials. A real pass needs independent source evidence and final task verification.'
+  qualification='Resource, admission, UI-launch and harness failures never count as model-driven trials. A real pass needs independent source evidence and final task verification.'
   runs=@($records)
 }
 New-Item -ItemType Directory -Force (Split-Path -Parent $ReportPath)|Out-Null
