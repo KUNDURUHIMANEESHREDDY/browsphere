@@ -261,7 +261,7 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
       // This is restricted to visible organic search results; the query is
       // never a permission grant. Accept short public research topics, not
       // opaque or oversized navigation payloads.
-      if(q.length<8||q.length>220||!/[a-z]{{3}}/i.test(q))return null;
+      if(q.length<8||q.length>{max_public_research_query_units}||!/[a-z]{{3}}/i.test(q))return null;
       const redirect=new URL(el.href);
       let target=redirect;
       if(redirect.hostname==="duckduckgo.com"&&redirect.pathname==="/l/"){{
@@ -883,7 +883,8 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
 }})();"#,
         request_id = request_id,
         max_nodes = max_nodes,
-        max_text_chars = max_text_chars
+        max_text_chars = max_text_chars,
+        max_public_research_query_units = super::policy::MAX_PUBLIC_RESEARCH_QUERY_UTF16_UNITS
     )
 }
 
@@ -1063,5 +1064,15 @@ mod dialog_root_regression {
         assert!(script.contains("\"DIALOG\""));
         // The inactive document is only traversed in the no-modal branch.
         assert!(script.contains("} else {"));
+    }
+
+    #[test]
+    fn public_search_result_capture_uses_the_same_bounded_query_limit_as_policy() {
+        let script = build_snapshot_script(Uuid::nil(), 120, 24000);
+        assert!(script.contains(&format!(
+            "q.length>{}",
+            super::super::policy::MAX_PUBLIC_RESEARCH_QUERY_UTF16_UNITS
+        )));
+        assert!(!script.contains("q.length>220"));
     }
 }

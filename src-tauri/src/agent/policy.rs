@@ -347,6 +347,11 @@ pub fn named_research_waypoint(goal:&str, stage:usize)->Option<Url>{
 /// Strip only presentation metadata from a user-authored demo task.
 /// The full original goal still goes through read-only/safety checks and
 /// independent verification. This changes search discovery text only.
+/// Shared with the native DOM search-result extractor. JavaScript String.length
+/// counts UTF-16 code units, so Rust uses the same unit before authorizing a
+/// bootstrap query. Keep this bounded rather than widening result extraction.
+pub const MAX_PUBLIC_RESEARCH_QUERY_UTF16_UNITS: usize = 300;
+
 pub fn public_research_objective(goal:&str)->&str{
     let mut text=goal.trim();
     if let Some((before,_))=text.split_once(" Tests:"){
@@ -385,9 +390,11 @@ fn compact_public_outing_query(goal:&str)->Option<String>{
 
 pub fn public_research_bootstrap(goal: &str, origin: &str) -> Option<Url> {
     let objective=public_research_objective(goal);
+    let query=public_research_query(goal);
     if !matches!(origin, "about:blank" | "browsphere://start")
         || !super::deliberation::read_only(goal)
-        || objective.len() > 300
+        || objective.encode_utf16().count() > MAX_PUBLIC_RESEARCH_QUERY_UTF16_UNITS
+        || query.encode_utf16().count() > MAX_PUBLIC_RESEARCH_QUERY_UTF16_UNITS
         || goal.chars().any(char::is_control)
         || !["find ", "research ", "compare ", "search ", "look up ", "visit ", "plan "]
             .iter().any(|prefix| objective.to_ascii_lowercase().starts_with(prefix))
@@ -396,7 +403,6 @@ pub fn public_research_bootstrap(goal: &str, origin: &str) -> Option<Url> {
         || requested_search_entry_url(goal).is_some()
     { return None; }
     let mut url = Url::parse("https://html.duckduckgo.com/html/").ok()?;
-    let query=public_research_query(goal);
     url.query_pairs_mut().append_pair("q",&query);
     Some(url)
 }
@@ -1202,6 +1208,17 @@ mod research_bootstrap_tests {
         assert_eq!(url.host_str(),Some("html.duckduckgo.com"));
         assert!(public_research_bootstrap(goal,"https://example.org").is_none());
     }
+    #[test]
+    fn long_bounded_documentation_query_stays_extractable_by_native_results() {
+        let goal="Visit the current PostgreSQL Constraints documentation and report whether a CHECK constraint rejects a row when its expression evaluates to NULL, plus what constraint should be used when NULL values must be forbidden. Cite the official PostgreSQL page.";
+        let url=public_research_bootstrap(goal,"about:blank").expect("bounded documentation research");
+        let query=url.query_pairs().find(|(k,_)|k=="q").unwrap().1.to_string();
+        assert!(query.encode_utf16().count()>220);
+        assert!(query.encode_utf16().count()<=MAX_PUBLIC_RESEARCH_QUERY_UTF16_UNITS);
+        let too_long=format!("Visit {}", "documentation ".repeat(30));
+        assert!(public_research_bootstrap(&too_long,"about:blank").is_none());
+    }
+
     #[test] fn course_discovery_fallback_preserves_compact_query(){
         let goal="Find three free Python courses suitable for beginners from different learning platforms. Check whether they provide free certificates, compare their duration and recommend the best one.";
         let original=public_research_bootstrap(goal,"about:blank").unwrap();
