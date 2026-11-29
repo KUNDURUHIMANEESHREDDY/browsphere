@@ -1643,7 +1643,7 @@
               return (
                 '<li>' +
                   '<div data-action="switch-tab" data-tab-id="' + t.id + '" class="group flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg text-[12px] cursor-pointer transition ' + itemClasses + '">' +
-                    '<span class="truncate">' + esc(getTabDisplayTitle(t)) + '</span>' +
+                    '<span class="tt-label">' + tabGlyphHtml(t) + '<span class="truncate">' + esc(getTabDisplayTitle(t)) + '</span></span>' +
                     '<button type="button" data-action="close-tab" data-tab-id="' + t.id + '" title="Close Tab" class="opacity-0 group-hover:opacity-70 hover:!opacity-100 px-1 rounded text-[11px]">✕</button>' +
                   '</div>' +
                 '</li>'
@@ -1675,7 +1675,7 @@
             });
             if (!items.length) return '';
             var rows = items.map(function (b) {
-              return '<button type="button" data-action="navigate" data-url="' + esc(b.url) + '" class="w-full text-left px-2 py-1.5 rounded-lg text-[12px] hover:bg-black/5 dark:hover:bg-white/10 truncate block">🔖 ' + esc(b.title) + '</button>';
+              return '<button type="button" data-action="navigate" data-url="' + esc(b.url) + '" class="w-full text-left px-2 py-1.5 rounded-lg text-[12px] hover:bg-black/5 dark:hover:bg-white/10 truncate block">' + uiIcon('bookmark') + esc(b.title) + '</button>';
             }).join('');
             return '<div class="space-y-1"><div class="px-1.5 text-[10.5px] font-semibold opacity-55">' + esc(folder) + '</div>' + rows + '</div>';
           }).join('');
@@ -1775,11 +1775,11 @@
           querySection =
             '<div class="space-y-1">' +
               '<button type="button" data-omni-action="navigate" data-url="' + esc(q) + '" class="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 font-medium transition text-left">' +
-                '<span class="truncate">🔍 Search <strong>' + esc(browserSettings.searchEngine) + '</strong> for "' + esc(q) + '"</span>' +
+                '<span class="truncate">' + uiIcon('search') + 'Search <strong>' + esc(browserSettings.searchEngine) + '</strong> for "' + esc(q) + '"</span>' +
                 '<span class="text-[10px] font-mono opacity-50 shrink-0">↵</span>' +
               '</button>' +
               '<button type="button" data-omni-action="ask-ai" data-query="' + esc(q) + '" class="w-full flex items-center justify-between px-2.5 py-2 rounded-lg bg-[#007AFF]/10 text-[#007AFF] font-medium hover:bg-[#007AFF]/18 transition text-left">' +
-                '<span class="truncate">✦ Ask ' + esc(browserSettings.aiEngine.split(' ')[0]) + ' AI about "<strong>' + esc(q) + '</strong>"</span>' +
+                '<span class="truncate">' + uiIcon('spark') + 'Ask ' + esc(browserSettings.aiEngine.split(' ')[0]) + ' AI about "<strong>' + esc(q) + '</strong>"</span>' +
                 '<span class="text-[10px] font-mono shrink-0">AI Chat ↵</span>' +
               '</button>' +
             '</div>';
@@ -1799,7 +1799,7 @@
           '<div class="space-y-0.5">' +
             hitsHtml +
             '<button type="button" data-omni-action="settings" class="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 text-left transition">' +
-              '<span class="font-medium">⚙️ Browsphere Settings &amp; Preferences</span>' +
+              '<span class="font-medium">' + uiIcon('gear') + 'Browsphere Settings &amp; Preferences</span>' +
               '<span class="text-[11px] font-mono opacity-50">browsphere://settings</span>' +
             '</button>' +
           '</div>';
@@ -2801,7 +2801,115 @@
         document.documentElement.setAttribute('data-reduced-motion', browserSettings.reducedMotion ? 'true' : 'false');
       }
 
+      /* ----------------------------------------------------------------------
+         Tab icons (toolbar strip left of the address bar, sidebar, tab strip).
+         Icons are generated locally from the page host, so browsing history is
+         never sent to a third-party favicon service.
+         ---------------------------------------------------------------------- */
+      function uiIcon(name) {
+        var paths = {
+          bookmark: '<path d="M6 4h12v17l-6-4-6 4V4z"/>',
+          search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>',
+          spark: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/>',
+          gear: '<path d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><circle cx="12" cy="12" r="3"/>'
+        };
+        return '<svg class="ui-ico ui-ico-inline" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" ' +
+          'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (paths[name] || '') + '</svg>';
+      }
+
+      function tabHostOf(url) {
+        return String(url || '').replace(/^[a-z][\w+.-]*:\/\//i, '').split(/[\/?#]/)[0].replace(/^www\./i, '');
+      }
+
+      function tabGlyphHtml(tab) {
+        var url = String(tab.history[tab.historyIndex] || '');
+        var svgOpen = '<svg class="tt-glyph-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" ' +
+          'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
+        var inner;
+        if (tab.luciaTask) {
+          return '<span class="tt-glyph tt-glyph-lucia" aria-hidden="true"><svg viewBox="0 0 24 24" fill="currentColor">' +
+            '<rect x="2" y="9" width="3" height="7" rx="1.5"/><rect x="7" y="5" width="3" height="15" rx="1.5"/>' +
+            '<rect x="12" y="2" width="3" height="20" rx="1.5"/><rect x="17" y="7" width="3" height="11" rx="1.5"/></svg></span>';
+        }
+        if (getTabConversation(tab)) {
+          inner = '<path d="M21 12a8 8 0 01-11.6 7.1L4 20l1-4.4A8 8 0 1121 12z"/>';
+        } else if (url === 'about:blank') {
+          inner = '<rect x="5" y="3" width="14" height="18" rx="2"/>';
+        } else if (url.indexOf('browsphere://') === 0) {
+          inner = '<circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5 5-2z"/>';
+        } else {
+          var host = tabHostOf(url);
+          var letter = (host.match(/[a-z0-9]/i) || ['•'])[0].toUpperCase();
+          var hash = 2166136261;
+          for (var i = 0; i < host.length; i++) { hash ^= host.charCodeAt(i); hash = Math.imul(hash, 16777619) >>> 0; }
+          hash = hash % 360;
+          return '<span class="tt-glyph tt-mono" style="--h:' + hash + '" aria-hidden="true">' + esc(letter) + '</span>';
+        }
+        return '<span class="tt-glyph" aria-hidden="true">' + svgOpen + inner + '</svg></span>';
+      }
+
+      var toolbarTabsBound = false;
+      function bindToolbarTabIcons() {
+        if (toolbarTabsBound) return;
+        toolbarTabsBound = true;
+        document.addEventListener('auxclick', function (e) {
+          var el = e.target && e.target.closest ? e.target.closest('.tt-tab') : null;
+          if (el && e.button === 1) { e.preventDefault(); closeTab(el.dataset.tabId); }
+        });
+        document.addEventListener('keydown', function (e) {
+          var el = e.target && e.target.closest ? e.target.closest('.tt-tab') : null;
+          if (!el) return;
+          var id = el.dataset.tabId;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault(); switchToTab(id);
+          } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+            e.preventDefault();
+            var idx = tabs.findIndex(function (t) { return t.id === id; });
+            var next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+            if (next) {
+              switchToTab(next.id);
+              var focusEl = document.querySelector('.tt-tab.is-active');
+              if (focusEl) focusEl.focus();
+            }
+          } else if (e.key === 'Delete') {
+            e.preventDefault(); closeTab(id);
+          }
+        });
+      }
+
+      function renderToolbarTabIcons() {
+        var nav = document.getElementById('toolbarTabIcons');
+        if (!nav) return;
+        bindToolbarTabIcons();
+        nav.innerHTML = tabs.map(function (t) {
+          var active = t.id === activeTabId;
+          var title = getTabDisplayTitle(t);
+          return (
+            '<div role="tab" tabindex="' + (active ? '0' : '-1') + '" aria-selected="' + (active ? 'true' : 'false') + '" ' +
+              'data-action="switch-tab" data-tab-id="' + esc(t.id) + '" title="' + esc(title) + '" aria-label="' + esc(title) + '" ' +
+              'class="tt-tab' + (active ? ' is-active' : '') + '">' +
+              tabGlyphHtml(t) +
+              '<button type="button" tabindex="-1" data-action="close-tab" data-tab-id="' + esc(t.id) + '" class="tt-close" ' +
+                'title="Close tab" aria-label="Close ' + esc(title) + '">' +
+                '<svg viewBox="0 0 10 10" width="8" height="8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">' +
+                '<path d="M2 2l6 6M8 2L2 8"/></svg>' +
+              '</button>' +
+            '</div>'
+          );
+        }).join('');
+        nav.classList.toggle('is-overflowing', nav.scrollWidth > nav.clientWidth + 1);
+        var activeEl = nav.querySelector('.tt-tab.is-active');
+        if (activeEl) {
+          var left = activeEl.offsetLeft - nav.offsetLeft;
+          if (left < nav.scrollLeft) nav.scrollLeft = Math.max(0, left - 12);
+          else if (left + activeEl.offsetWidth > nav.scrollLeft + nav.clientWidth) {
+            nav.scrollLeft = left + activeEl.offsetWidth - nav.clientWidth + 12;
+          }
+        }
+      }
+
       function renderSeparateTabStrip() {
+        renderToolbarTabIcons();
         var strip = document.getElementById('separateTabStrip');
         if (!strip) return;
         if (browserSettings.tabLayout !== 'Separate') {
@@ -2819,7 +2927,7 @@
             : 'opacity-70 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10';
           return (
             '<div data-action="switch-tab" data-tab-id="' + t.id + '" class="flex items-center justify-between gap-2 px-3 py-1 rounded-lg max-w-[190px] cursor-pointer transition ' + cls + '">' +
-              '<span class="truncate">' + esc(getTabDisplayTitle(t)) + '</span>' +
+              '<span class="tt-label">' + tabGlyphHtml(t) + '<span class="truncate">' + esc(getTabDisplayTitle(t)) + '</span></span>' +
               '<button type="button" data-action="close-tab" data-tab-id="' + t.id + '" class="opacity-50 hover:opacity-100 text-[10px]">✕</button>' +
             '</div>'
           );

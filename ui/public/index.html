@@ -6,7 +6,7 @@
   <title>Browsphere - AI-Native Browser</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400..700&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./src/tailwind.css" />
   <link rel="stylesheet" href="./src/ai-preferences.css" />
   <link rel="stylesheet" href="./src/main-chat.css" />
@@ -38,7 +38,7 @@
         </div>
 
         <!-- Sidebar Toggle (⌘⇧L) -->
-        <button type="button" data-action="toggle-sidebar" title="Show/Hide Sidebar (⌘⇧L)" class="ml-1 p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition flex items-center gap-1 opacity-80 hover:opacity-100">
+        <button type="button" data-action="toggle-sidebar" title="Show/Hide Sidebar (⌘⇧L)" class="tb-btn ml-1 p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition flex items-center gap-1 opacity-80 hover:opacity-100">
           <svg class="w-[18px] h-[18px]" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24">
             <rect x="3" y="4" width="18" height="16" rx="3" />
             <line x1="9" y1="4" x2="9" y2="20" />
@@ -47,12 +47,12 @@
 
         <!-- Back / Forward History Navigation -->
         <div class="flex items-center gap-0.5">
-          <button type="button" id="btnHistoryBack" data-action="history-back" title="Back" class="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition disabled:opacity-30 disabled:pointer-events-none">
+          <button type="button" id="btnHistoryBack" data-action="history-back" title="Back" class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition disabled:opacity-30 disabled:pointer-events-none">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7" />
             </svg>
           </button>
-          <button type="button" id="btnHistoryForward" data-action="history-forward" title="Forward" class="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition disabled:opacity-30 disabled:pointer-events-none">
+          <button type="button" id="btnHistoryForward" data-action="history-forward" title="Forward" class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition disabled:opacity-30 disabled:pointer-events-none">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" />
             </svg>
@@ -60,21 +60,21 @@
         </div>
 
         <!-- Home / Start Page Button -->
-        <button type="button" data-action="go-home" title="Homepage / Start Page" class="hidden md:flex p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-75 hover:opacity-100">
+        <button type="button" data-action="go-home" title="Homepage / Start Page" class="tb-btn hidden md:flex p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-75 hover:opacity-100">
           <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M3 10.5L12 3l9 7.5V20a1 1 0 01-1 1h-5.5v-6h-5v6H4a1 1 0 01-1-1v-9.5z" />
           </svg>
         </button>
 
         <!-- Private Browsing Toggle -->
-        <button type="button" id="toolbarPrivateBtn" data-action="toggle-private" title="Toggle Private Browsing" class="hidden lg:flex p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-75 hover:opacity-100">
+        <button type="button" id="toolbarPrivateBtn" data-action="toggle-private" title="Toggle Private Browsing" class="tb-btn hidden lg:flex p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-75 hover:opacity-100">
           <svg class="w-4 h-4 text-purple-500" fill="none" stroke="currentColor" stroke-width="1.85" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
           </svg>
         </button>
 
         <!-- Light / Dark Appearance Toggle -->
-        <button type="button" data-action="toggle-theme" title="Toggle Light / Dark Appearance" class="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100">
+        <button type="button" data-action="toggle-theme" title="Toggle Light / Dark Appearance" class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100">
           <svg id="themeIconSun" class="w-4 h-4 hidden" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
             <circle cx="12" cy="12" r="4" />
             <path stroke-linecap="round" d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
@@ -84,6 +84,9 @@
           </svg>
         </button>
       </div>
+
+      <!-- Open-tab icons: live list of current tabs, sits directly left of the address bar -->
+      <nav id="toolbarTabIcons" class="toolbar-tabs" role="tablist" aria-label="Open tabs"></nav>
 
       <!-- Center Cluster: Unified Smart Omnibar -->
       <div class="flex-1 max-w-[610px] mx-1.5 relative">
@@ -168,8 +171,6 @@
       <div class="flex items-center gap-1 shrink-0">
         
         <!-- THE SINGLE AI QUICK CHAT BUTTON (ANCHORED POPOVER TRIGGER) -->
-
-        <!-- THE SINGLE AI QUICK CHAT BUTTON (ANCHORED POPOVER TRIGGER) -->
         <button
           type="button"
           id="aiChatTriggerBtn"
@@ -188,7 +189,7 @@
           data-action="toggle-popover"
           data-target="sharePopover"
           title="Share"
-          class="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100"
+          class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100"
         >
           <svg class="w-[17px] h-[17px]" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M4 12v7a2 2 0 002 2h12a2 2 0 002-2v-7M16 6l-4-4-4 4M12 2v13" />
@@ -200,7 +201,7 @@
           type="button"
           data-action="new-tab"
           title="New Tab (⌘T)"
-          class="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100"
+          class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100"
         >
           <svg class="w-[17px] h-[17px]" fill="none" stroke="currentColor" stroke-width="1.85" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M12 5v14M5 12h14" />
@@ -213,7 +214,7 @@
           data-action="toggle-popover"
           data-target="downloadsPopover"
           title="Show Downloads"
-          class="relative p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100"
+          class="tb-btn relative p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100"
         >
           <svg class="w-[17px] h-[17px]" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
             <circle cx="12" cy="12" r="9" stroke-opacity="0.35" />
@@ -227,7 +228,7 @@
           type="button"
           data-action="toggle-tab-overview"
           title="Show Tab Overview (⌘⇧\)"
-          class="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100"
+          class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100"
         >
           <svg class="w-[17px] h-[17px]" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24">
             <rect x="4" y="4" width="6.5" height="6.5" rx="1.5" />
@@ -243,7 +244,7 @@
           id="devInspectorToolbarBtn"
           data-action="toggle-inspector"
           title="Show Web Inspector (⌥⌘I)"
-          class="hidden p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 text-amber-500 transition"
+          class="tb-btn hidden p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 text-amber-500 transition"
         >
           <svg class="w-[17px] h-[17px]" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
@@ -256,7 +257,7 @@
           data-action="open-settings"
           data-pane="general"
           title="Browsphere Settings (⌘,)"
-          class="p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100"
+          class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100"
         >
           <svg class="w-[17px] h-[17px]" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
@@ -607,7 +608,7 @@
       >
         <div class="flex items-center justify-between pb-2 border-b border-black/10 dark:border-white/10 shrink-0">
           <div class="flex items-center gap-2">
-            <span class="w-5 h-5 rounded-md bg-[#007AFF]/15 text-[#007AFF] flex items-center justify-center text-[11px] font-bold">⚡</span>
+            <span class="w-5 h-5 rounded-md bg-[#007AFF]/15 text-[#007AFF] flex items-center justify-center text-[11px] font-bold"><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/></svg></span>
             <div>
               <div class="font-semibold text-[12.5px] leading-tight">Automations Hub</div>
               <div class="text-[10px] opacity-60">Browser · HTTP APIs · Local Files &amp; Commands</div>
@@ -706,11 +707,11 @@
             <span>AirDrop</span>
           </button>
           <button type="button" data-action="share-service" data-service="Messages" class="p-2 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 flex flex-col items-center gap-1">
-            <span class="w-8 h-8 rounded-full bg-emerald-500/15 text-emerald-500 flex items-center justify-center font-bold">💬</span>
+            <span class="w-8 h-8 rounded-full bg-emerald-500/15 text-emerald-500 flex items-center justify-center font-bold"><svg class="ui-ico ui-ico-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 01-11.6 7.1L4 20l1-4.4A8 8 0 1121 12z"/></svg></span>
             <span>Messages</span>
           </button>
           <button type="button" data-action="share-service" data-service="Mail" class="p-2 rounded-xl hover:bg-black/5 dark:hover:bg-white/10 flex flex-col items-center gap-1">
-            <span class="w-8 h-8 rounded-full bg-sky-500/15 text-sky-500 flex items-center justify-center font-bold">✉</span>
+            <span class="w-8 h-8 rounded-full bg-sky-500/15 text-sky-500 flex items-center justify-center font-bold"><svg class="ui-ico ui-ico-lg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg></span>
             <span>Mail</span>
           </button>
         </div>
@@ -725,7 +726,7 @@
           </button>
           <button type="button" data-action="reading-add" class="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 flex items-center justify-between">
             <span>Add to Reading List</span>
-            <span class="opacity-45 text-[10px]">👓</span>
+            <span class="opacity-45"><svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="14" r="3.5"/><circle cx="17" cy="14" r="3.5"/><path d="M10.5 14h3M3.5 14L5 8M20.5 14L19 8"/></svg></span>
           </button>
         </div>
       </div>
@@ -774,16 +775,9 @@
           <!-- Native macOS NSWindow Titlebar + NSToolbar Icon Strip -->
           <div class="macos-prefs-toolbar px-3.5 pt-2.5 pb-2 shrink-0">
             <div class="grid grid-cols-3 items-center mb-2">
-              <div class="flex items-center gap-2 group">
-                <button type="button" data-action="close-settings" title="Close" class="w-3 h-3 rounded-full bg-[#FF5F57] border border-[#E0443E] flex items-center justify-center text-[8px] text-black/70 font-bold">
-                  <span class="opacity-0 group-hover:opacity-100 leading-none">×</span>
-                </button>
-                <span class="w-3 h-3 rounded-full bg-black/15 dark:bg-white/15"></span>
-                <span class="w-3 h-3 rounded-full bg-black/15 dark:bg-white/15"></span>
-              </div>
               <div id="settingsWindowTitle" class="text-[13px] font-semibold text-center tracking-tight">General</div>
               <div class="text-right">
-                <button type="button" data-action="close-settings" class="text-[12px] text-[#007AFF] dark:text-[#0A84FF] hover:underline font-medium">Done</button>
+                <button type="button" data-action="close-settings" class="prefs-done">Done</button>
               </div>
             </div>
 

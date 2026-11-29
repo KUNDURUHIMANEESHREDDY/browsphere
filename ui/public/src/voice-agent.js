@@ -242,18 +242,18 @@
       const mic = document.createElement('button');
       mic.type='button'; mic.title='Dictate and send a query';
       mic.innerHTML=microphoneSvg;
-      mic.style.cssText='border-radius:999px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;flex-shrink:0;background:rgba(113,133,230,.08);color:#5668a2;cursor:pointer;';
+      mic.className='nt-icon-btn';
       const agent=document.createElement('button');
       agent.type='button';
       agent.dataset.browsphereVoiceAgent='';
       agent.title='Start Lucia Voice Agent';
       agent.setAttribute('aria-label','Start Lucia Voice Agent');
       agent.innerHTML=waveformSvg;
-      agent.style.cssText='border-radius:11px;width:34px;height:34px;display:flex;align-items:center;justify-content:center;flex-shrink:0;background:rgba(119,112,231,.09);color:#7773cf;cursor:pointer;';
+      agent.className='nt-icon-btn';
       const gear=document.createElement('button');
       gear.type='button'; gear.title='Voice settings';gear.setAttribute('aria-label','Voice settings');
       gear.innerHTML=gearSvg;
-      gear.style.cssText='border-radius:9px;width:30px;height:30px;display:flex;align-items:center;justify-content:center;flex-shrink:0;color:#818ba3;cursor:pointer;';
+      gear.className='nt-icon-btn';
       const submit=mainForm.querySelector('button[type="submit"]');
       if (submit) {
         submit.before(gear, agent, mic);

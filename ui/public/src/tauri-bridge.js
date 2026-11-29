@@ -23,9 +23,41 @@
     return null;
   }
 
-  const invoke = getTauriCore();
-  const hasTauri = Boolean(invoke);
-  const listen = getTauriListen();
+  function isNativeShellContext() {
+    const host = String(window.location.hostname || '').toLowerCase();
+    return host === 'tauri.localhost' ||
+      window.location.protocol === 'tauri:' ||
+      window.location.protocol === 'about:' ||
+      Boolean(getTauriCore());
+  }
+
+  async function waitForTauriCore() {
+    for (let attempt = 0; attempt < 80; attempt++) {
+      const core = getTauriCore();
+      if (core) return core;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error('Tauri core was not ready during native shell startup');
+  }
+
+  async function waitForTauriListen() {
+    for (let attempt = 0; attempt < 80; attempt++) {
+      const nativeListen = getTauriListen();
+      if (nativeListen) return nativeListen;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error('Tauri events were not ready during native shell startup');
+  }
+
+  const hasTauri = isNativeShellContext();
+  const invoke = hasTauri
+    ? async (cmd, args) => (await waitForTauriCore())(cmd, args)
+    : null;
+  const listen = hasTauri
+    ? (event, handler) => waitForTauriListen()
+        .then((nativeListen) => nativeListen(event, handler))
+        .catch(() => () => {})
+    : null;
 
   // Capture unexpected UI failures without uploading or storing stack traces,
   // full error messages, URLs, prompts, or app state.
