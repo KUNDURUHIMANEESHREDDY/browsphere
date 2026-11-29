@@ -1713,6 +1713,17 @@ fn page_state_fingerprint(snapshot: &DomSnapshot) -> u64 {
     state.finish()
 }
 
+/// Select only the scroll required to reveal an independently bound named
+/// link. Generic evidence acquisition cannot replace a pending navigation
+/// objective, and an ambiguous/missing named link must not grant a click.
+fn exact_source_recovery_scroll(goal: &str, snapshot: &DomSnapshot) -> Option<BrowserAction> {
+    if crate::agent::evidence_verifier::research_link_request(goal).is_some() {
+        crate::agent::evidence_verifier::research_link_reveal_scroll(goal, snapshot)
+    } else {
+        Some(BrowserAction::Scroll { delta_y: 650 })
+    }
+}
+
 /// Identical semantic actions stay identical when DOM nodes receive new IDs.
 fn action_state_signature(stage: usize, action: &BrowserAction, snapshot: &DomSnapshot) -> String {
     let mut action_hash = std::collections::hash_map::DefaultHasher::new();
@@ -1750,7 +1761,11 @@ fn action_state_signature(stage: usize, action: &BrowserAction, snapshot: &DomSn
             None
         }
         BrowserAction::Scroll { delta_y } => {
+            // Viewport position is a native observation, not a model claim.
+            // Two identical scrolls from different positions are distinct;
+            // repeating at an unchanged position still triggers the guard.
             delta_y.hash(&mut action_hash);
+            snapshot.structure.scroll_y.hash(&mut action_hash);
             None
         }
         BrowserAction::Complete { .. } => None,
@@ -6026,6 +6041,13 @@ async fn run_browser_loop(
                 .is_err();
         let ineffective_evidence_scroll =
             matches!(&action,BrowserAction::Scroll{delta_y} if *delta_y<=0);
+        let recovery_scroll = if exact_requested_read_only_source {
+            exact_source_recovery_scroll(&goal, &snapshot)
+        } else { None };
+        let wrong_named_link_scroll = crate::agent::evidence_verifier::research_link_request(&goal).is_some()
+            && matches!((&action, &recovery_scroll),
+                (BrowserAction::Scroll { delta_y: proposed }, Some(BrowserAction::Scroll { delta_y: needed }))
+                    if proposed != needed);
         // On the exact user-requested read-only source, a model/supervisor that
         // proposes an unrelated click, premature completion, or an upward/zero
         // evidence scroll before any progress does not receive broader permissions.
@@ -6038,13 +6060,15 @@ async fn run_browser_loop(
             && exact_source_scroll_recoveries < 2
             && (proposed_outside_objective
                 || matches!(action, BrowserAction::Complete { .. })
-                || ineffective_evidence_scroll)
+                || ineffective_evidence_scroll || wrong_named_link_scroll)
         {
-            action = BrowserAction::Scroll { delta_y: 650 };
-            action_binding_error = None;
-            exact_source_scroll_recoveries = exact_source_scroll_recoveries.saturating_add(1);
-            thought="Acquire more evidence on the exact requested source instead of following an unrelated control".into();
-            model_route.push_str(" / exact_source_evidence_scroll");
+            if let Some(scroll) = recovery_scroll {
+                action = scroll;
+                action_binding_error = None;
+                exact_source_scroll_recoveries = exact_source_scroll_recoveries.saturating_add(1);
+                thought="Acquire relevant evidence or reveal the exact requested link using observed geometry".into();
+                model_route.push_str(" / exact_source_evidence_scroll");
+            }
         }
         let source_path_repair = crate::agent::action_intelligence::outside_requested_source_page(
             &goal, &snapshot, &action,
@@ -10281,6 +10305,31 @@ mod live_loop_recovery_tests {
         let mut url = before.clone();
         url.origin = "https://docs.example.test/documentation".into();
         assert!(material_page_change(&before, &url));
+    }
+
+    #[test]
+    fn repeated_scroll_signature_distinguishes_observed_viewport_positions_only() {
+        let mut before = sample_observed_page("scroll", false, "Long documentation page body.");
+        before.structure.scroll_y = Some(0);
+        let action = BrowserAction::Scroll { delta_y: 650 };
+        let mut after = before.clone();
+        after.structure.scroll_y = Some(650);
+        assert_ne!(action_state_signature(0,&action,&before),action_state_signature(0,&action,&after));
+        assert_eq!(action_state_signature(0,&action,&after),action_state_signature(0,&action,&after.clone()));
+        let mut unreported = after.clone();
+        unreported.structure.scroll_y = None;
+        assert_eq!(action_state_signature(0,&action,&unreported),action_state_signature(0,&action,&unreported.clone()));
+    }
+
+    #[test]
+    fn named_research_recovery_never_substitutes_generic_evidence_scroll() {
+        let goal = "Visit https://example.org/guide/ and follow the Images link, then report one recommendation about informative images, citing a supporting passage.";
+        let mut page = sample_observed_page("scroll", false, "Public documentation with informative image guidance.");
+        page.origin = "https://example.org/guide/".into();
+        page.interactive_nodes.clear();
+        assert!(crate::agent::evidence_verifier::research_link_request(goal).is_some());
+        assert!(exact_source_recovery_scroll(goal,&page).is_none());
+        assert!(matches!(exact_source_recovery_scroll("Visit https://example.org/guide/ and report the guidance, citing a passage.",&page),Some(BrowserAction::Scroll{delta_y:650})));
     }
 
     #[test]
