@@ -403,11 +403,64 @@ fn window_close(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn window_minimize(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(chat) = app.get_webview_window("ai-chat") {
-        let _ = chat.hide();
+    let chat = app.get_webview_window("ai-chat");
+    if let Some(chat) = chat.as_ref() {
+        // Never let a transient companion-window race cancel the user's main
+        // minimize action. Request a normal hide first, then let the bounded
+        // native recovery loop below enforce the final Windows visibility state.
+        if chat.set_always_on_top(false).is_err() || chat.hide().is_err() {
+            diagnostics::record("errors", "lucia_hide_deferred",
+                serde_json::json!({"component": "lucia"}));
+        }
+        #[cfg(windows)]
+        if ensure_native_window_hidden(chat).is_err() {
+            diagnostics::record("errors", "lucia_hide_deferred",
+                serde_json::json!({"component": "lucia"}));
+        }
     }
     if let Some(w) = app.get_window("main") {
         w.minimize().map_err(|e| e.to_string())?;
+    }
+    // Release builds can expose a longer Windows z-order race than debug builds.
+    // Keep Lucia hidden only while the main HWND is actually minimized, then
+    // stop immediately so restoring Browsphere can reopen the companion normally.
+    #[cfg(windows)]
+    if let Some(chat) = chat {
+        let _ = ensure_native_window_hidden(&chat);
+        let app_for_hide = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut visible_reappearances = 0u8;
+            // Keep supervising for the whole practical minimize transition.
+            // The loop exits immediately when the main HWND is restored, so this
+            // does not delay normal reopen behavior.
+            for _ in 0..150 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let still_minimized = app_for_hide
+                    .get_webview_window("main")
+                    .and_then(|window| native_window_is_minimized(&window))
+                    .unwrap_or(false);
+                if !still_minimized {
+                    break;
+                }
+                if native_window_is_visible(&chat) == Some(true) {
+                    visible_reappearances = visible_reappearances.saturating_add(1);
+                }
+                let _ = chat.hide();
+                let _ = ensure_native_window_hidden(&chat);
+                // Some WebView2/Win32 transitions can re-show an owned top-level
+                // companion after an earlier successful hide. Count reappearances
+                // across the full minimize interval instead of requiring them to
+                // be consecutive. If it keeps happening, destroy only the Lucia
+                // UI; the Rust-side run continues and the window recreates on open.
+                if visible_reappearances >= 3 {
+                    if chat.close().is_ok() {
+                        diagnostics::record("runtime", "lucia_minimize_close_fallback",
+                            serde_json::json!({"component": "lucia"}));
+                    }
+                    break;
+                }
+            }
+        });
     }
     Ok(())
 }
@@ -432,6 +485,49 @@ fn compute_ai_chat_rect(app: &tauri::AppHandle) -> (f64, f64, f64, f64) {
     (900.0, 120.0, chat_w, 520.0)
 }
 
+#[cfg(windows)]
+fn native_window_is_visible(window: &tauri::WebviewWindow) -> Option<bool> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindowVisible(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+
+    let hwnd = window.hwnd().ok()?;
+    Some(unsafe { IsWindowVisible(hwnd.0 as *mut std::ffi::c_void) != 0 })
+}
+
+#[cfg(windows)]
+fn native_window_is_minimized(window: &tauri::WebviewWindow) -> Option<bool> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsIconic(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+
+    let hwnd = window.hwnd().ok()?;
+    Some(unsafe { IsIconic(hwnd.0 as *mut std::ffi::c_void) != 0 })
+}
+
+#[cfg(windows)]
+fn ensure_native_window_hidden(window: &tauri::WebviewWindow) -> Result<(), String> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: *mut std::ffi::c_void, command: i32) -> i32;
+    }
+    const SW_HIDE: i32 = 0;
+    if native_window_is_visible(window) == Some(false) {
+        return Ok(());
+    }
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    unsafe {
+        let _ = ShowWindow(hwnd.0 as *mut std::ffi::c_void, SW_HIDE);
+    }
+    if native_window_is_visible(window) == Some(false) {
+        Ok(())
+    } else {
+        Err("Lucia companion remained visible after native hide".into())
+    }
+}
+
 #[tauri::command]
 async fn toggle_ai_chat_window(
     app: tauri::AppHandle,
@@ -449,6 +545,10 @@ async fn toggle_ai_chat_window(
     let private_mode = is_private.unwrap_or(false);
 
     if let Some(chat) = app.get_webview_window("ai-chat") {
+        #[cfg(windows)]
+        let currently_visible = native_window_is_visible(&chat)
+            .unwrap_or_else(|| chat.is_visible().unwrap_or(false));
+        #[cfg(not(windows))]
         let currently_visible = chat.is_visible().unwrap_or(false);
         let should_open = force_open.unwrap_or(!currently_visible);
         if should_open {
@@ -504,6 +604,10 @@ async fn toggle_ai_chat_window(
         .build()
         .map_err(|e| format!("Failed to create Lucia window: {e}"))?;
 
+    #[cfg(windows)]
+    if let Some(view) = app.get_webview("ai-chat") {
+        attach_webview_failure_diagnostics(&view, "lucia");
+    }
     let _ = chat.set_focus();
 
     let chat_clone = chat.clone();
@@ -1253,6 +1357,8 @@ async fn open_or_navigate_tab_inner(
         )
         .map_err(|e| format!("Failed to attach child WebView2 view: {e}"))?;
 
+    #[cfg(windows)]
+    attach_webview_failure_diagnostics(&child_wv, "tab");
     agent::reactive_perception::attach_native_hint_receiver(&child_wv, label.clone(), state.perception.clone())?;
     // CDP video receiver only; no image retention until a gated Lucia visual read.
     agent::live_visual::attach(&child_wv, label.clone())?;
@@ -3043,7 +3149,7 @@ fn write_startup_log(_data_dir: &std::path::Path, msg: &str) {
     #[cfg(debug_assertions)]
     eprintln!("[Browsphere Startup] {msg}");
     if msg.starts_with("Data dir:") {
-        diagnostics::record("runtime", "startup_ready", serde_json::json!({
+        diagnostics::record("runtime", "data_directory_ready", serde_json::json!({
             "component": "browsphere"
         }));
     } else {
@@ -3121,6 +3227,41 @@ mod e2e_webview2_config_tests {
     }
 }
 
+#[cfg(windows)]
+fn attach_webview_failure_diagnostics(view: &tauri::Webview, component: &'static str) {
+    use webview2_com::{ProcessFailedEventHandler, Microsoft::Web::WebView2::Win32::*};
+    use std::cell::Cell;
+    let chrome = component == "chrome";
+    let result = view.with_webview(move |native| {
+        let Ok(core) = (unsafe { native.controller().CoreWebView2() }) else {
+            diagnostics::record("errors", "webview_failure_hook_unavailable", serde_json::json!({"component": component}));
+            return;
+        };
+        let attempted = Cell::new(false);
+        let handler = ProcessFailedEventHandler::create(Box::new(move |sender, args| {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+            let known = args.as_ref().is_some_and(|a| unsafe { a.ProcessFailedKind(&mut kind).is_ok() });
+            diagnostics::record("crash", "webview_process_failed", serde_json::json!({
+                "component": component, "kind": if known { kind.0 } else { -1 }
+            }));
+            // Retry the application chrome once after a renderer exit. Do not
+            // automatically replay website requests or reload a failed browser process.
+            if chrome && known && kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED && !attempted.replace(true) {
+                let recovered = sender.as_ref().is_some_and(|core| unsafe { core.Reload().is_ok() });
+                diagnostics::record("runtime", "webview_reload_requested", serde_json::json!({"component": component, "outcome": recovered}));
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        if unsafe { core.add_ProcessFailed(&handler, &mut token) }.is_err() {
+            diagnostics::record("errors", "webview_failure_hook_unavailable", serde_json::json!({"component": component}));
+        }
+    });
+    if result.is_err() {
+        diagnostics::record("errors", "webview_failure_hook_unavailable", serde_json::json!({"component": component}));
+    }
+}
+
 fn main() {
     let data_dir = resolve_data_dir();
     diagnostics::init(&data_dir);
@@ -3192,7 +3333,18 @@ fn main() {
             match tauri::Builder::default()
         .setup(move |app| {
             let resource_root = app.path().resource_dir()?;
-            let private_ai = tauri::async_runtime::block_on(bundled_ai::BundledAi::launch(&resource_root))?;
+            let private_ai = match tauri::async_runtime::block_on(bundled_ai::BundledAi::launch(&resource_root)) {
+                Ok(service) => service,
+                Err(_) => {
+                    diagnostics::record(
+                        "errors",
+                        "bundled_ai_start_failed",
+                        serde_json::json!({"error_kind": "bundled_ai"}),
+                    );
+                    tracing::warn!("Bundled local AI unavailable; continuing without it");
+                    None
+                }
+            };
             if let Some(ref service) = private_ai {
                 tauri::async_runtime::block_on(async {
                     let mut router = state_for_sched.router.lock().await;
@@ -3208,8 +3360,13 @@ fn main() {
                 app.handle().clone(), state_for_sched.perception.clone(), perception_rx
             ));
             if let Some(win) = app.get_webview_window("main") {
+                #[cfg(windows)]
+                if let Some(view) = app.get_webview("main") {
+                    attach_webview_failure_diagnostics(&view, "chrome");
+                }
                 let _ = win.show();
                 let _ = win.set_focus();
+                diagnostics::record("runtime", "startup_ready", serde_json::json!({"component": "browsphere"}));
             } else {
                 diagnostics::record("errors", "main_window_missing",
                     serde_json::json!({"error_kind": "main_window"}));
@@ -3368,7 +3525,11 @@ fn main() {
             context
         }).map(|app| {
             app.run(|handle, event| {
+                if let tauri::RunEvent::ExitRequested { code, .. } = &event {
+                    diagnostics::record("runtime", "exit_requested", serde_json::json!({"component": "browsphere", "count": code}));
+                }
                 if let tauri::RunEvent::Exit = event {
+                    diagnostics::record("runtime", "clean_exit", serde_json::json!({"component": "browsphere"}));
                     if let Some(service) = handle.try_state::<std::sync::Mutex<Option<bundled_ai::BundledAi>>>() {
                         if let Ok(mut service) = service.lock() { service.take(); }
                     }
@@ -3378,6 +3539,7 @@ fn main() {
             Ok(()) => {}
             Err(e) => {
                 write_startup_log(&data_dir, &format!("Tauri runtime exit error: {e}"));
+                std::process::exit(1);
             }
         }
 }

@@ -100,7 +100,7 @@
   }
 
   function isFullModalOpen() {
-    const modals = ['tabOverviewModal', 'safariSettingsModal'];
+    const modals = ['tabOverviewModal', 'browsphereSettingsModal'];
     for (const id of modals) {
       const el = document.getElementById(id);
       if (el && !el.classList.contains('hidden')) return true;
@@ -996,37 +996,11 @@
   // Wire frameless window controls + automatic ResizeObserver / MutationObserver for child WebView2 geometry & z-order
   if (hasTauri && invoke) {
     const setupNativeShell = () => {
-      const controls = document.querySelector('[aria-label="Window Controls"]');
-      if (controls) {
-        const btns = controls.querySelectorAll('button');
-        if (btns[0]) {
-          btns[0].addEventListener('click', (e) => {
-            e.preventDefault();
-            e.stopImmediatePropagation();
-            invoke('window_close').catch(() => {});
-          }, true);
-        }
-        if (btns[1]) {
-          btns[1].addEventListener('click', (e) => {
-            e.preventDefault();
-            e.stopImmediatePropagation();
-            invoke('window_minimize').catch(() => {});
-          }, true);
-        }
-        if (btns[2]) {
-          btns[2].addEventListener('click', (e) => {
-            e.preventDefault();
-            e.stopImmediatePropagation();
-            invoke('window_toggle_maximize').catch(() => {});
-          }, true);
-        }
-      }
-
       const toolbar = document.querySelector('header.macos-toolbar');
       if (toolbar) {
         toolbar.addEventListener('mousedown', (e) => {
           if (e.button !== 0) return;
-          if (e.target.closest('button, input, a, select, textarea, form, .omnibar-shell, #omnibarDropdown')) {
+          if (!(e.target instanceof Element) || e.target.closest('button, input, a, select, textarea, form, [data-action], [role=tab], .toolbar-tabs, .omnibar-shell, #omnibarDropdown')) {
             return;
           }
           if (e.detail === 2) {
@@ -1050,7 +1024,7 @@
         'sharePopover',
         'omnibarDropdown',
         'tabOverviewModal',
-        'safariSettingsModal',
+        'browsphereSettingsModal',
         'newTabHistoryDrawer',
         'leftSidebar'
       ];

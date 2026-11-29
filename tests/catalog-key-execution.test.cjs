@@ -4,7 +4,7 @@ const fs=require("node:fs");
 const vm=require("node:vm");
 const src=fs.readFileSync("src-tauri/src/agent/action_executor.rs","utf8");
 const a=src.indexOf("fn build_key_script_mode("),b=src.indexOf("fn build_select_script(",a);
-const raw=src.slice(a,b).match(/format!\(r#"([\s\S]*?)"#,/)[1];
+const raw=src.slice(a,b).match(/format!\(\s*r#"([\s\S]*?)"#\s*,/)[1];
 const origin="https://www.croma.com/",query="apple macbook air m4";
 function script(scope){return raw.replace("{id_json}",JSON.stringify("search")).replace("{key_json}",JSON.stringify("Enter")).replace("{scope}",JSON.stringify(scope)).replaceAll("{{","{").replaceAll("}}","}");}
 function fixture({value=query,href=origin,blocked=false,form=null}={}){

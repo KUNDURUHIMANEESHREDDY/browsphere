@@ -1,7 +1,7 @@
 # Real-website Lucia acceptance for all eligible installed Ollama model tags.
 # Runs the existing native WebView2 acceptance sequentially, never a fake site.
 param(
-  [ValidateSet('webdev','w3c','all')][string]$Scenario='webdev',
+  [ValidateSet('webdev','w3c','w3clink','all','unfamiliar5','go-doc','rust-api','django-test','postgres-constraints','sqlite-foreignkeys')][string]$Scenario='webdev',
   [ValidateRange(1,10)][int]$Repetitions=1,
   [string[]]$Models=@(),
   [string]$SupervisorModel='lfm3:1.7b',
@@ -40,7 +40,7 @@ foreach($model in @($tags.models)){
       if($free -lt $needed) {
         $status='resource_blocked_model_budget'
         $detail="$free MiB free; estimated safe launch gate $needed MiB"
-        $scenarioCount=if($Scenario -eq 'all'){2}else{1}
+        $scenarioCount=if($Scenario -eq 'all'){3}elseif($Scenario -eq 'unfamiliar5'){5}else{1}
         $blocked=$Repetitions*$scenarioCount
       } else {
         $sha=[System.Security.Cryptography.SHA256]::Create()
@@ -56,7 +56,8 @@ foreach($model in @($tags.models)){
           $verified=[int]$trial.passed
           $failed=[int]$trial.failed
           $blocked=[int]$trial.resource_blocked
-          $status=if($trial.all_passed -and $trialExit -eq 0){'passed'}elseif($trial.executed -gt 0){'failed_verification'}else{'resource_blocked'}
+          $expectedTrials=$Repetitions*$(if($Scenario -eq 'all'){3}elseif($Scenario -eq 'unfamiliar5'){5}else{1})
+        $status=if($trial.all_passed -and $trialExit -eq 0 -and $trial.total -eq $expectedTrials -and $verified -eq $expectedTrials){'passed'}elseif($trial.executed -gt 0){'failed_verification'}else{'resource_blocked'}
         }else{$status='missing_trial_report'}
       }
     }

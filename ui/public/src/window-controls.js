@@ -21,6 +21,15 @@
   });
 
   function nativeWindow(root) {
+    // Coordinate the main window with Lucia's companion using native commands.
+    var core = root && root.__TAURI__ && root.__TAURI__.core;
+    if (core && typeof core.invoke === 'function') {
+      return {
+        close: function () { return core.invoke('window_close'); },
+        minimize: function () { return core.invoke('window_minimize'); },
+        toggleMaximize: function () { return core.invoke('window_toggle_maximize'); }
+      };
+    }
     var getter = root && root.__TAURI__ && root.__TAURI__.window &&
       root.__TAURI__.window.getCurrentWindow;
     if (typeof getter !== 'function') return null;

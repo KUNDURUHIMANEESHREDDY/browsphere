@@ -36,7 +36,11 @@ pub struct DomNodeSummary {
 /// Bounded structural counts from the native visible DOM. No input values,
 /// HTML, hidden metadata, or page-supplied classification instructions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProductObservation {pub heading:String,pub price:String,pub context:String}
+pub struct ProductObservation {
+    pub heading: String,
+    pub price: String,
+    pub context: String,
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PageStructure {
@@ -82,6 +86,7 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
   const EXPLICIT_LINK_SOURCE = null;
   const NAMED_RESEARCH_SOURCE = null;
   const FOCUS_TERMS = [];
+  if(!document.documentElement || !document.body) return null;
 
   const SENSITIVE_RE = /(password|passwd|passcode|otp|one[-_]?time|cvv|cvc|card[-_]?num|cc[-_]|ssn|secret|api[-_]?key|token)/i;
   const INTERACTIVE_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA", "SUMMARY", "OPTION", "DIALOG"]);
@@ -890,60 +895,156 @@ pub async fn request_live_dom_snapshot(
     // IPC from remote page origins is intentionally not permitted by Tauri.
     // Use the native WebView2 script-completion callback to read this result.
     let script = build_snapshot_script(Uuid::new_v4(), 120, 24000);
-    let value = crate::agent::native_eval::eval_json(
-        app, webview_label, script, timeout_ms
-    ).await.ok()?;
-    serde_json::from_value(value).ok()
+    let value =
+        match crate::agent::native_eval::eval_json(app, webview_label, script, timeout_ms).await {
+            Ok(value) => value,
+            Err(reason) => {
+                tracing::warn!(
+                    category = observation_error_category(&reason),
+                    "Native DOM observation unavailable"
+                );
+                return None;
+            }
+        };
+    if value.is_null() {
+        tracing::warn!(
+            category = "empty_script_result",
+            "Native DOM observation unavailable"
+        );
+        return None;
+    }
+    match serde_json::from_value(value) {
+        Ok(snapshot) => Some(snapshot),
+        Err(_) => {
+            // Never log serialized page content or serde's value-containing error.
+            tracing::warn!(
+                category = "snapshot_schema",
+                "Native DOM observation unavailable"
+            );
+            None
+        }
+    }
 }
 
+fn observation_error_category(reason: &str) -> &'static str {
+    if reason.contains("timed out") {
+        "callback_timeout"
+    } else if reason.contains("No active browser tab") {
+        "missing_tab"
+    } else if reason.contains("invalid script result") {
+        "invalid_json"
+    } else if reason.contains("channel closed") {
+        "callback_closed"
+    } else {
+        "native_dispatch"
+    }
+}
 
 /// Scope public search-result link resolution to an explicitly named source.
 /// Never exposes Bing redirect tokens or arbitrary outbound links.
 pub async fn request_named_research_snapshot(
-    app:&tauri::AppHandle,label:&str,name:&str,timeout_ms:u64
-)->Option<DomSnapshot>{
-    if name.len()<2||name.len()>48||!name.chars()
-        .all(|c|c.is_ascii_alphanumeric()||matches!(c,' '|'-'|'&')){return None}
-    let payload=serde_json::to_string(name).ok()?;
-    let script=build_snapshot_script(Uuid::new_v4(),120,24000)
-        .replace("const NAMED_RESEARCH_SOURCE = null;",
-            &format!("const NAMED_RESEARCH_SOURCE = {payload};"));
-    let value=crate::agent::native_eval::eval_json(app,label,script,timeout_ms).await.ok()?;
+    app: &tauri::AppHandle,
+    label: &str,
+    name: &str,
+    timeout_ms: u64,
+) -> Option<DomSnapshot> {
+    if name.len() < 2
+        || name.len() > 48
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '&'))
+    {
+        return None;
+    }
+    let payload = serde_json::to_string(name).ok()?;
+    let script = build_snapshot_script(Uuid::new_v4(), 120, 24000).replace(
+        "const NAMED_RESEARCH_SOURCE = null;",
+        &format!("const NAMED_RESEARCH_SOURCE = {payload};"),
+    );
+    let value = crate::agent::native_eval::eval_json(app, label, script, timeout_ms)
+        .await
+        .ok()?;
     serde_json::from_value(value).ok()
 }
 
 /// Only the compiled explicit-link task requests this observation. Ordinary
 // snapshots continue to suppress cross-origin hrefs.
-pub async fn request_explicit_link_snapshot(app:&tauri::AppHandle,label:&str,source:&str,timeout_ms:u64)->Option<DomSnapshot>{
-    let u=super::browser_skills::public_url(source)?;
-    if u.scheme()!="https"||u.query().is_some()||u.fragment().is_some(){return None;}
-    let payload=serde_json::to_string(source).ok()?;
-    let script=build_snapshot_script(Uuid::new_v4(),120,24000).replace("const EXPLICIT_LINK_SOURCE = null;",&format!("const EXPLICIT_LINK_SOURCE = {payload};"));
-    let value=crate::agent::native_eval::eval_json(app,label,script,timeout_ms).await.ok()?;
+pub async fn request_explicit_link_snapshot(
+    app: &tauri::AppHandle,
+    label: &str,
+    source: &str,
+    timeout_ms: u64,
+) -> Option<DomSnapshot> {
+    let u = super::browser_skills::public_url(source)?;
+    if u.scheme() != "https" || u.query().is_some() || u.fragment().is_some() {
+        return None;
+    }
+    let payload = serde_json::to_string(source).ok()?;
+    let script = build_snapshot_script(Uuid::new_v4(), 120, 24000).replace(
+        "const EXPLICIT_LINK_SOURCE = null;",
+        &format!("const EXPLICIT_LINK_SOURCE = {payload};"),
+    );
+    let value = crate::agent::native_eval::eval_json(app, label, script, timeout_ms)
+        .await
+        .ok()?;
     serde_json::from_value(value).ok()
 }
 
 // The ordinary serializer remains the authority for all fields; only its
 // observation order is changed by an independently localized viewport point.
-pub async fn request_point_snapshot(app:&tauri::AppHandle,label:&str,point:super::multimodal_perception::VisualPoint,viewport:&super::multimodal_perception::Viewport)->Option<(DomSnapshot,String)>{
-    if !point.valid()||!viewport.valid(){return None;}
+pub async fn request_point_snapshot(
+    app: &tauri::AppHandle,
+    label: &str,
+    point: super::multimodal_perception::VisualPoint,
+    viewport: &super::multimodal_perception::Viewport,
+) -> Option<(DomSnapshot, String)> {
+    if !point.valid() || !viewport.valid() {
+        return None;
+    }
     #[derive(Deserialize)]
-    struct Hit{snapshot:DomSnapshot,hit_id:Option<String>}
-    let payload=serde_json::json!({"point":point,"viewport":viewport});
-    let script=build_snapshot_script(Uuid::new_v4(),120,24000).replace("const POINT_PROBE = null;",&format!("const POINT_PROBE = {payload};"));
-    let value=crate::agent::native_eval::eval_json(app,label,script,1800).await.ok()?;
-    let result:Hit=serde_json::from_value(value).ok()?;
-    Some((result.snapshot,result.hit_id?))
+    struct Hit {
+        snapshot: DomSnapshot,
+        hit_id: Option<String>,
+    }
+    let payload = serde_json::json!({"point":point,"viewport":viewport});
+    let script = build_snapshot_script(Uuid::new_v4(), 120, 24000).replace(
+        "const POINT_PROBE = null;",
+        &format!("const POINT_PROBE = {payload};"),
+    );
+    let value = crate::agent::native_eval::eval_json(app, label, script, 1800)
+        .await
+        .ok()?;
+    let result: Hit = serde_json::from_value(value).ok()?;
+    Some((result.snapshot, result.hit_id?))
 }
-
 
 /// Goal-scoped native evidence capture. Terms originate from the user's
 /// compiled read-only contrast, not from an untrusted model or web page.
-pub async fn request_reference_snapshot(app:&tauri::AppHandle,label:&str,terms:&[String])->Option<DomSnapshot>{
-    if terms.is_empty()||terms.len()>2||terms.iter().any(|s|s.is_empty()||s.chars().count()>60||!s.chars().all(|c|c.is_alphanumeric()||matches!(c,' '|'-'|'_'))){return None;}
-    let payload=serde_json::to_string(terms).ok()?;
-    let script=build_snapshot_script(Uuid::new_v4(),120,24000).replace("const FOCUS_TERMS = [];",&format!("const FOCUS_TERMS = {payload};"));
-    let value=crate::agent::native_eval::eval_json(app,label,script,2500).await.ok()?;
+pub async fn request_reference_snapshot(
+    app: &tauri::AppHandle,
+    label: &str,
+    terms: &[String],
+) -> Option<DomSnapshot> {
+    if terms.is_empty()
+        || terms.len() > 2
+        || terms.iter().any(|s| {
+            s.is_empty()
+                || s.chars().count() > 60
+                || !s
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        })
+    {
+        return None;
+    }
+    let payload = serde_json::to_string(terms).ok()?;
+    let script = build_snapshot_script(Uuid::new_v4(), 120, 24000).replace(
+        "const FOCUS_TERMS = [];",
+        &format!("const FOCUS_TERMS = {payload};"),
+    );
+    let value = crate::agent::native_eval::eval_json(app, label, script, 2500)
+        .await
+        .ok()?;
     serde_json::from_value(value).ok()
 }
 

@@ -17,12 +17,16 @@ pub struct ActionResult {
 }
 
 fn build_click_script(request_id: Uuid, node_id: &str) -> String {
-    build_click_script_at(request_id,node_id,None)
+    build_click_script_at(request_id, node_id, None)
 }
 
-fn build_click_script_at(request_id:Uuid,node_id:&str,point:Option<&super::multimodal_perception::GroundedPoint>)->String{
+fn build_click_script_at(
+    request_id: Uuid,
+    node_id: &str,
+    point: Option<&super::multimodal_perception::GroundedPoint>,
+) -> String {
     let id_json = serde_json::to_string(node_id).unwrap_or_else(|_| "\"\"".to_string());
-    let point_json=serde_json::to_string(&point).unwrap_or_else(|_|"null".into());
+    let point_json = serde_json::to_string(&point).unwrap_or_else(|_| "null".into());
     format!(
         r#"(function() {{
   const REQUEST_ID = "{request_id}";
@@ -139,7 +143,8 @@ fn build_click_script_at(request_id:Uuid,node_id:&str,point:Option<&super::multi
   }}
 }})();"#,
         request_id = request_id,
-        id_json = id_json, point_json = point_json
+        id_json = id_json,
+        point_json = point_json
     )
 }
 
@@ -226,14 +231,107 @@ fn build_type_script(request_id: Uuid, node_id: &str, text: &str) -> String {
     )
 }
 
-fn build_key_script(node_id: &str, key: &str) -> String {
-    build_key_script_mode(node_id,key,None)
+/// Read only a boolean from the already observed public query control.
+/// No actual field value or page exception is returned, logged or persisted.
+fn build_public_query_readback(origin: &str, node_id: &str, expected: &str) -> String {
+    let scope = serde_json::json!([origin, node_id, expected]).to_string();
+    format!(
+        r#"(function() {{
+      const [origin,id,expected]={scope};
+      try {{
+        if (location.href!==origin) return null;
+        const matches=[];
+        const visit=root=>{{
+          for(const el of root.querySelectorAll('*')) {{
+            if(el.getAttribute('data-aether-id')===id) matches.push(el);
+            if(el.shadowRoot) visit(el.shadowRoot);
+          }}
+        }};
+        visit(document);
+        if(matches.length!==1) return null;
+        const el=matches[0];
+        if(!el.isConnected||el.disabled||el.readOnly||el.getAttribute('aria-disabled')==='true')return null;
+        if(!el.matches('input[type="search"],input[role="searchbox"],input[name="search"],input[name="search_query"],input[name="q"],input[placeholder*="search" i],input[aria-label*="search" i],textarea[role="searchbox"],textarea[name="q"]'))return null;
+        const protectedField=/password|passwd|passcode|otp|one[-_]?time|cvv|cvc|card|cc[-_]|ssn|secret|api[-_]?key|token|email|phone|address|login/i;
+        const attributes=n=>[n.name,n.id,n.type,n.autocomplete,n.placeholder,n.getAttribute('aria-label')].join(' ');
+        if(protectedField.test(attributes(el))||!['INPUT','TEXTAREA'].includes(el.tagName))return null;
+        if(el.form&&Array.from(el.form.elements).some(n=>protectedField.test(attributes(n))))return null;
+        if(el.tagName==='INPUT'&&!['search','text'].includes(el.type))return null;
+        const style=getComputedStyle(el),rect=el.getBoundingClientRect();
+        if(style.display==='none'||style.visibility!=='visible'||rect.width<2||rect.height<2)return null;
+        const proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+        const getter=Object.getOwnPropertyDescriptor(proto,'value')?.get;
+        return getter ? getter.call(el)===expected : null;
+      }} catch(_) {{return null;}}
+    }})()"#
+    )
 }
-fn build_key_script_mode(node_id:&str,key:&str,native_scope:Option<(&str,&str)>)->String {
-    let scope=serde_json::to_string(&native_scope).unwrap_or_else(|_|"null".into());
+
+pub fn public_query_readback_eligible(
+    page: &super::dom_extractor::DomSnapshot,
+    action: &BrowserAction,
+) -> bool {
+    let BrowserAction::TypeText {
+        node_id,
+        is_sensitive: false,
+        ..
+    } = action
+    else {
+        return false;
+    };
+    let mut candidates = page
+        .interactive_nodes
+        .iter()
+        .filter(|n| n.node_id == *node_id);
+    let Some(node) = candidates.next() else {
+        return false;
+    };
+    candidates.next().is_none()
+        && !node.is_sensitive
+        && !node.is_submit
+        && matches!(node.search_state.as_deref(), Some("empty" | "filled"))
+        && matches!(node.tag.as_str(), "input" | "textarea")
+        && (node.role == "searchbox" || node.label.to_ascii_lowercase().contains("search"))
+        && super::multimodal_perception::independent_discovery_allowed(page)
+}
+
+pub async fn public_query_matches(
+    app: &tauri::AppHandle,
+    tab: &str,
+    page: &super::dom_extractor::DomSnapshot,
+    action: &BrowserAction,
+) -> Option<bool> {
+    let BrowserAction::TypeText {
+        node_id,
+        text,
+        is_sensitive: false,
+    } = action
+    else {
+        return None;
+    };
+    if !public_query_readback_eligible(page, action) {
+        return None;
+    }
+    let result = super::native_eval::eval_json(
+        app,
+        tab,
+        build_public_query_readback(&page.origin, node_id, text),
+        1500,
+    )
+    .await
+    .ok()?;
+    result.as_bool()
+}
+
+fn build_key_script(node_id: &str, key: &str) -> String {
+    build_key_script_mode(node_id, key, None)
+}
+fn build_key_script_mode(node_id: &str, key: &str, native_scope: Option<(&str, &str)>) -> String {
+    let scope = serde_json::to_string(&native_scope).unwrap_or_else(|_| "null".into());
     let id_json = serde_json::to_string(node_id).unwrap_or_else(|_| "\"\"".into());
     let key_json = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into());
-    format!(r#"(function() {{
+    format!(
+        r#"(function() {{
       const target = {id_json};
       const key = {key_json};
       const scope = {scope};
@@ -329,13 +427,18 @@ fn build_key_script_mode(node_id:&str,key:&str,native_scope:Option<(&str,&str)>)
       }} catch (error) {{
         return fail("Key action failed: " + String(error).slice(0, 120));
       }}
-    }})();"#, id_json=id_json, key_json=key_json, scope=scope)
+    }})();"#,
+        id_json = id_json,
+        key_json = key_json,
+        scope = scope
+    )
 }
 
 fn build_select_script(node_id: &str, option_label: &str) -> String {
     let id_json = serde_json::to_string(node_id).unwrap_or_else(|_| "\"\"".into());
     let label_json = serde_json::to_string(option_label).unwrap_or_else(|_| "\"\"".into());
-    format!(r#"(function() {{
+    format!(
+        r#"(function() {{
       const targetId = {id_json}, requestedLabel = {label_json}.trim().toLowerCase();
       const fail = detail => ({{success:false,detail}});
       function find(root) {{
@@ -377,12 +480,16 @@ fn build_select_script(node_id: &str, option_label: &str) -> String {
       }} catch (err) {{
         return fail("Select action failed: " + String(err).slice(0, 120));
       }}
-    }})();"#, id_json=id_json, label_json=label_json)
+    }})();"#,
+        id_json = id_json,
+        label_json = label_json
+    )
 }
 
 fn build_checked_script(node_id: &str, expected: bool) -> String {
     let id_json = serde_json::to_string(node_id).unwrap_or_else(|_| "\"\"".into());
-    format!(r#"(function() {{
+    format!(
+        r#"(function() {{
       const targetId = {id_json}, expected = {expected};
       const fail = detail => ({{success:false,detail}});
       function find(root) {{
@@ -423,7 +530,10 @@ fn build_checked_script(node_id: &str, expected: bool) -> String {
       }} catch (error) {{
         return fail("Toggle action failed: " + String(error).slice(0,120));
       }}
-    }})();"#, id_json=id_json, expected=expected)
+    }})();"#,
+        id_json = id_json,
+        expected = expected
+    )
 }
 
 fn build_scroll_script(request_id: Uuid, delta_y: i32) -> String {
@@ -435,8 +545,11 @@ fn build_scroll_script(request_id: Uuid, delta_y: i32) -> String {
     return {{ success, detail }};
   }}
   try {{
+    const before = window.scrollY;
     window.scrollBy({{ top: {delta_y}, left: 0, behavior: "instant" }});
-    return postResult(true, `Scrolled by {delta_y}px (scrollY=${{Math.round(window.scrollY)}})`);
+    const after = window.scrollY;
+    if (after === before) return postResult(false, `Scroll did not change viewport (scrollY=${{Math.round(after)}})`);
+    return postResult(true, `Observed scroll changed viewport from ${{Math.round(before)}} to ${{Math.round(after)}}`);
   }} catch (err) {{
     return postResult(false, `Scroll error: ${{String(err)}}`);
   }}
@@ -469,20 +582,32 @@ async fn eval_in_active_tab(
 }
 
 /// Only for ordinary, already policy-approved, freshly bound clicks.
-pub async fn execute_visual_click(app:&tauri::AppHandle,label:&str,node_id:&str,point:&super::multimodal_perception::GroundedPoint)->ActionResult{
-    let script=build_click_script_at(Uuid::new_v4(),node_id,Some(point));
-    match crate::agent::native_eval::eval_json(app,label,script,1800).await {
-        Ok(value)=>serde_json::from_value(value).unwrap_or(ActionResult{success:false,detail:"No visual click acknowledgement".into()}),
-        Err(_)=>ActionResult{success:false,detail:"Visual click acknowledgement unavailable".into()}
+pub async fn execute_visual_click(
+    app: &tauri::AppHandle,
+    label: &str,
+    node_id: &str,
+    point: &super::multimodal_perception::GroundedPoint,
+) -> ActionResult {
+    let script = build_click_script_at(Uuid::new_v4(), node_id, Some(point));
+    match crate::agent::native_eval::eval_json(app, label, script, 1800).await {
+        Ok(value) => serde_json::from_value(value).unwrap_or(ActionResult {
+            success: false,
+            detail: "No visual click acknowledgement".into(),
+        }),
+        Err(_) => ActionResult {
+            success: false,
+            detail: "Visual click acknowledgement unavailable".into(),
+        },
     }
 }
 
 /// The workflow graph supplies a freshly bound, explicitly approved same-origin
 /// anchor. Revalidate href, label, visibility and hit testing atomically at
 /// dispatch. No page-supplied URL can replace the approved destination.
-pub(super) fn workflow_link_script(node_id:&str,source:&str,dest:&str,label:&str)->String{
-    let data=serde_json::json!({"id":node_id,"source":source,"dest":dest,"label":label});
-    format!(r#"(function(){{
+pub(super) fn workflow_link_script(node_id: &str, source: &str, dest: &str, label: &str) -> String {
+    let data = serde_json::json!({"id":node_id,"source":source,"dest":dest,"label":label});
+    format!(
+        r#"(function(){{
       const expected={data};
       const stop=()=>({{success:false,detail:"Workflow link no longer matches approved visible anchor"}});
       if(location.href!==expected.source)return stop();
@@ -505,54 +630,213 @@ pub(super) fn workflow_link_script(node_id:&str,source:&str,dest:&str,label:&str
       if(!hit||!(hit===el||el.contains(hit))||(hit!==el&&hit.closest('a,button,input,select,textarea,[role],[tabindex]')!==el))return stop();
       el.click();
       return {{success:true,detail:"Approved native workflow link dispatched; destination not yet verified"}};
-    }})()"#)
+    }})()"#
+    )
 }
-pub async fn execute_workflow_link(app:&tauri::AppHandle,tab:&str,node_id:&str,source:&str,dest:&str,label:&str)->ActionResult{
-    match crate::agent::native_eval::eval_json(app,tab,workflow_link_script(node_id,source,dest,label),1800).await{
-        Ok(value)=>serde_json::from_value(value).unwrap_or(ActionResult{success:false,detail:"Workflow link acknowledgement unavailable".into()}),
-        Err(_)=>ActionResult{success:false,detail:"Workflow link result unavailable; do not retry uncertain dispatch".into()},
+/// Reuse the workflow executor's exact href, visibility and hit-test checks.
+/// Additionally compare every visible same-label anchor's raw destination in
+/// the same synchronous dispatch. Do not export raw hrefs or query strings.
+/// Authored directly: patching a different script by string replacement would
+/// silently drift if the base script changed.
+fn research_link_script(node_id: &str, source: &str, dest: &str, label: &str) -> String {
+    let data = serde_json::json!({"id":node_id,"source":source,"dest":dest,"label":label});
+    format!(
+        r#"(function(){{
+      const expected={data};
+      const stop=()=>({{success:false,detail:"Named research link no longer matches the approved visible anchor"}});
+      if(location.href!==expected.source)return stop();
+      const nodes=document.querySelectorAll('[data-aether-id="'+CSS.escape(expected.id)+'"]');
+      if(nodes.length!==1)return stop();
+      const el=nodes[0];
+      const normal=s=>String(s||"").replace(/\s+/g," ").trim();
+      const fold=s=>normal(s).toLowerCase();
+      if(el.tagName!=="A"||!el.isConnected||el.href!==expected.dest||
+        el.hasAttribute("download")||el.hasAttribute("onclick")||
+        (el.target&&el.target.toLowerCase()!=="_self")||
+        el.closest('form,[contenteditable=true],[hidden],[aria-hidden=true],[inert]')||
+        el.matches(':disabled,[aria-disabled=true]')||
+        ![normal(el.innerText),normal(el.getAttribute("aria-label")),normal(el.title)].some(t=>fold(t)===fold(expected.label)))return stop();
+      const r=el.getBoundingClientRect(),style=getComputedStyle(el);
+      if(style.visibility!=="visible"||style.display==="none"||style.pointerEvents==="none"||r.width<2||r.height<2)return stop();
+      const x=Math.max(0,r.left)+(Math.min(innerWidth,r.right)-Math.max(0,r.left))/2;
+      const y=Math.max(0,r.top)+(Math.min(innerHeight,r.bottom)-Math.max(0,r.top))/2;
+      if(!(x>=0&&x<innerWidth&&y>=0&&y<innerHeight&&x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom))return stop();
+      const hit=document.elementFromPoint(x,y);
+      if(!hit||!(hit===el||el.contains(hit))||(hit!==el&&hit.closest('a,button,input,select,textarea,[role],[tabindex]')!==el))return stop();
+      const visible=a=>{{
+        const b=a.getBoundingClientRect(),s=getComputedStyle(a);
+        return b.width>=2&&b.height>=2&&s.display!=="none"&&s.visibility==="visible"&&
+          !a.closest('[hidden],[aria-hidden="true"],[inert]');
+      }};
+      const candidates=Array.from(document.querySelectorAll('a')).filter(a=>
+        visible(a)&&[a.innerText,a.getAttribute("aria-label"),a.title].some(t=>fold(t)===fold(expected.label)));
+      if(!candidates.includes(el)||candidates.some(a=>a.href!==expected.dest||
+        a.hasAttribute("download")||a.hasAttribute("onclick")||
+        (a.target&&a.target.toLowerCase()!=="_self")||
+        a.closest('form,[contenteditable=true]')||a.matches('[aria-disabled=true]')))return stop();
+      el.click();
+      return {{success:true,detail:"Approved named research link dispatched; destination not yet verified"}};
+    }})()"#
+    )
+}
+pub async fn execute_research_link(
+    app: &tauri::AppHandle,
+    tab: &str,
+    node_id: &str,
+    source: &str,
+    dest: &str,
+    label: &str,
+) -> ActionResult {
+    match crate::agent::native_eval::eval_json(
+        app,
+        tab,
+        research_link_script(node_id, source, dest, label),
+        3000,
+    )
+    .await
+    {
+        Ok(v) => serde_json::from_value(v).unwrap_or(ActionResult {
+            success: false,
+            detail: "Named link acknowledgement unavailable".into(),
+        }),
+        Err(_) => ActionResult {
+            success: false,
+            detail: "Named link dispatch uncertain; reobserve rather than replay".into(),
+        },
+    }
+}
+
+pub async fn execute_workflow_link(
+    app: &tauri::AppHandle,
+    tab: &str,
+    node_id: &str,
+    source: &str,
+    dest: &str,
+    label: &str,
+) -> ActionResult {
+    match crate::agent::native_eval::eval_json(
+        app,
+        tab,
+        workflow_link_script(node_id, source, dest, label),
+        1800,
+    )
+    .await
+    {
+        Ok(value) => serde_json::from_value(value).unwrap_or(ActionResult {
+            success: false,
+            detail: "Workflow link acknowledgement unavailable".into(),
+        }),
+        Err(_) => ActionResult {
+            success: false,
+            detail: "Workflow link result unavailable; do not retry uncertain dispatch".into(),
+        },
     }
 }
 
 /// Native keyboard events, only after policy-bound input and exact public
 /// catalog query have been revalidated. A dispatch is not a search receipt.
 #[cfg(windows)]
-async fn catalog_key_event(app:&tauri::AppHandle,label:&str,event:&str)->Result<(),String>{
+async fn catalog_key_event(app: &tauri::AppHandle, label: &str, event: &str) -> Result<(), String> {
+    use std::sync::{Arc, Mutex};
     use tauri::Manager;
-    use std::sync::{Arc,Mutex};
     use tokio::sync::oneshot;
-    use webview2_com::{CallDevToolsProtocolMethodCompletedHandler,CoTaskMemPWSTR};
-    let view=app.get_webview(label).ok_or("Task tab unavailable")?;
-    let (tx,rx)=oneshot::channel::<Result<(),String>>();
-    let output=Arc::new(Mutex::new(Some(tx)));
+    use webview2_com::{CallDevToolsProtocolMethodCompletedHandler, CoTaskMemPWSTR};
+    let view = app.get_webview(label).ok_or("Task tab unavailable")?;
+    let (tx, rx) = oneshot::channel::<Result<(), String>>();
+    let output = Arc::new(Mutex::new(Some(tx)));
     let payload=serde_json::json!({"type":event,"key":"Enter","code":"Enter","windowsVirtualKeyCode":13,"nativeVirtualKeyCode":13,"text":if event=="keyDown"{"\r"}else{""}}).to_string();
-    view.with_webview(move|native|{
-        let finish=|result|{if let Some(tx)=output.lock().unwrap().take(){let _=tx.send(result);}};
-        let core=match unsafe{native.controller().CoreWebView2()}{Ok(c)=>c,Err(e)=>{finish(Err(e.to_string()));return;}};
-        let o=output.clone();
-        let handler=CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move|status,_|{
-            if let Some(tx)=o.lock().unwrap().take(){let _=tx.send(status.map_err(|e|e.to_string()));}Ok(())
-        }));
-        let method=CoTaskMemPWSTR::from("Input.dispatchKeyEvent");let params=CoTaskMemPWSTR::from(payload.as_str());
-        if let Err(e)=unsafe{core.CallDevToolsProtocolMethod(*method.as_ref().as_pcwstr(),*params.as_ref().as_pcwstr(),&handler)}{finish(Err(e.to_string()));}
-    }).map_err(|e|e.to_string())?;
-    tokio::time::timeout(std::time::Duration::from_secs(3),rx).await.map_err(|_|"Native keyboard timeout".to_string())?.map_err(|_|"Native keyboard callback closed".to_string())?
+    view.with_webview(move |native| {
+        let finish = |result| {
+            if let Some(tx) = output.lock().unwrap().take() {
+                let _ = tx.send(result);
+            }
+        };
+        let core = match unsafe { native.controller().CoreWebView2() } {
+            Ok(c) => c,
+            Err(e) => {
+                finish(Err(e.to_string()));
+                return;
+            }
+        };
+        let o = output.clone();
+        let handler =
+            CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, _| {
+                if let Some(tx) = o.lock().unwrap().take() {
+                    let _ = tx.send(status.map_err(|e| e.to_string()));
+                }
+                Ok(())
+            }));
+        let method = CoTaskMemPWSTR::from("Input.dispatchKeyEvent");
+        let params = CoTaskMemPWSTR::from(payload.as_str());
+        if let Err(e) = unsafe {
+            core.CallDevToolsProtocolMethod(
+                *method.as_ref().as_pcwstr(),
+                *params.as_ref().as_pcwstr(),
+                &handler,
+            )
+        } {
+            finish(Err(e.to_string()));
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    tokio::time::timeout(std::time::Duration::from_secs(3), rx)
+        .await
+        .map_err(|_| "Native keyboard timeout".to_string())?
+        .map_err(|_| "Native keyboard callback closed".to_string())?
 }
 #[cfg(windows)]
-pub async fn execute_catalog_enter(app:&tauri::AppHandle,label:&str,node_id:&str,origin:&str,query:&str)->ActionResult{
-    let script=build_key_script_mode(node_id,"Enter",Some((origin,query)));
-    let prepared=match crate::agent::native_eval::eval_json(app,label,script,1800).await{
-        Ok(v)=>match serde_json::from_value::<ActionResult>(v){Ok(r)=>r,Err(_)=>return ActionResult{success:false,detail:"Native search preparation returned invalid acknowledgement".into()}},
-        Err(_)=>return ActionResult{success:false,detail:"Native search preparation script unavailable".into()},
+pub async fn execute_catalog_enter(
+    app: &tauri::AppHandle,
+    label: &str,
+    node_id: &str,
+    origin: &str,
+    query: &str,
+) -> ActionResult {
+    let script = build_key_script_mode(node_id, "Enter", Some((origin, query)));
+    let prepared = match crate::agent::native_eval::eval_json(app, label, script, 1800).await {
+        Ok(v) => match serde_json::from_value::<ActionResult>(v) {
+            Ok(r) => r,
+            Err(_) => {
+                return ActionResult {
+                    success: false,
+                    detail: "Native search preparation returned invalid acknowledgement".into(),
+                }
+            }
+        },
+        Err(_) => {
+            return ActionResult {
+                success: false,
+                detail: "Native search preparation script unavailable".into(),
+            }
+        }
     };
-    if !prepared.success{return prepared;}
-    if let Err(e)=catalog_key_event(app,label,"keyDown").await{return ActionResult{success:false,detail:format!("Native Enter failed: {e}")};}
-    let _=catalog_key_event(app,label,"keyUp").await;
-    ActionResult{success:true,detail:"Native Enter dispatched; search result not yet verified".into()}
+    if !prepared.success {
+        return prepared;
+    }
+    if let Err(e) = catalog_key_event(app, label, "keyDown").await {
+        return ActionResult {
+            success: false,
+            detail: format!("Native Enter failed: {e}"),
+        };
+    }
+    let _ = catalog_key_event(app, label, "keyUp").await;
+    ActionResult {
+        success: true,
+        detail: "Native Enter dispatched; search result not yet verified".into(),
+    }
 }
 #[cfg(not(windows))]
-pub async fn execute_catalog_enter(_: &tauri::AppHandle,_:&str,_:&str,_:&str,_:&str)->ActionResult{
-    ActionResult{success:false,detail:"Native catalog keyboard is unavailable".into()}
+pub async fn execute_catalog_enter(
+    _: &tauri::AppHandle,
+    _: &str,
+    _: &str,
+    _: &str,
+    _: &str,
+) -> ActionResult {
+    ActionResult {
+        success: false,
+        detail: "Native catalog keyboard is unavailable".into(),
+    }
 }
 
 /// Executes an approved `BrowserAction` directly against the `active-tab` child WebView2
@@ -621,12 +905,17 @@ pub async fn execute_browser_action(
             let script = build_type_script(req_id, node_id, text);
             eval_in_active_tab(app, webview_label, pending_results, script, req_id, 1800).await
         }
-        BrowserAction::SetChecked { node_id, checked, .. } => {
+        BrowserAction::SetChecked {
+            node_id, checked, ..
+        } => {
             let req_id = Uuid::new_v4();
             let script = build_checked_script(node_id, *checked);
             eval_in_active_tab(app, webview_label, pending_results, script, req_id, 1800).await
         }
-        BrowserAction::SelectOption { node_id, option_label } => {
+        BrowserAction::SelectOption {
+            node_id,
+            option_label,
+        } => {
             let req_id = Uuid::new_v4();
             let script = build_select_script(node_id, option_label);
             eval_in_active_tab(app, webview_label, pending_results, script, req_id, 1800).await
@@ -634,9 +923,8 @@ pub async fn execute_browser_action(
         BrowserAction::PressKey { node_id, key } => {
             let req_id = Uuid::new_v4();
             let script = build_key_script(node_id, key);
-            let result = eval_in_active_tab(
-                app, webview_label, pending_results, script, req_id, 2200
-            ).await;
+            let result =
+                eval_in_active_tab(app, webview_label, pending_results, script, req_id, 2200).await;
             if result.success && key == "Escape" {
                 // Native HTMLDialogElement.close() updates its open flag
                 // immediately, but close event handlers run in a later task.
@@ -702,27 +990,73 @@ mod failure_recovery_execution_tests {
         assert!(script.contains("input[name=\"search\"]"));
         assert!(script.contains("searchFields.every(field => !String(field.value || '').trim())"));
         assert!(script.contains("Search form has no query; enter the requested search text first"));
-        assert!(script.find("Search form has no query").unwrap()
-            < script.find("el.click()").unwrap());
+        assert!(
+            script.find("Search form has no query").unwrap() < script.find("el.click()").unwrap()
+        );
     }
 
     #[test]
     fn enter_script_rejects_blank_search_before_request_submit() {
         let script = build_key_script("search_input", "Enter");
-        let blank = script.find("Search field is empty; enter the requested query first").unwrap();
+        let blank = script
+            .find("Search field is empty; enter the requested query first")
+            .unwrap();
         let submission = script.find("form.requestSubmit()").unwrap();
         assert!(blank < submission);
         assert!(script.contains("!String(el.value || el.textContent || \"\").trim()"));
     }
 
     #[test]
-    fn native_catalog_key_preparation_requires_exact_query_and_unobstructed_focus(){
-        let script=build_key_script_mode("search","Enter",Some(("https://www.croma.com/","apple macbook air m4")));
-        let bound=script.find("Catalog search query or destination changed").unwrap();
-        let hit=script.find("Search input not focused or obstructed").unwrap();
-        let dispatch=script.find("const proceed = el.dispatchEvent").unwrap();
-        assert!(bound<hit&&hit<dispatch);
+    fn native_catalog_key_preparation_requires_exact_query_and_unobstructed_focus() {
+        let script = build_key_script_mode(
+            "search",
+            "Enter",
+            Some(("https://www.croma.com/", "apple macbook air m4")),
+        );
+        let bound = script
+            .find("Catalog search query or destination changed")
+            .unwrap();
+        let hit = script
+            .find("Search input not focused or obstructed")
+            .unwrap();
+        let dispatch = script.find("const proceed = el.dispatchEvent").unwrap();
+        assert!(bound < hit && hit < dispatch);
         assert!(script.contains("location.href!==scope[0]"));
+    }
+    #[test]
+    fn research_link_script_is_constructed_without_string_replacement() {
+        let script = research_link_script(
+            "link",
+            "https://example.org/guide/",
+            "https://example.org/guide/images/",
+            "Informative Images",
+        );
+        assert!(
+            !script.contains(r#".replace(".includes(expected.label)"#),
+            "the guarded script must be authored directly, not patched by string replacement"
+        );
+        assert!(
+            !script.contains(r#".replace("el.click();"#),
+            "the guarded script must not be built by replacing the click call"
+        );
+        assert!(script.contains("fold(t)===fold(expected.label)"));
+        assert!(script.contains("el.href!==expected.dest"));
+        assert!(script.contains("candidates.some(a=>a.href!==expected.dest"));
+        assert!(script.contains("document.elementFromPoint"));
+        assert!(script.contains("location.href!==expected.source"));
+        assert!(script.contains("success:true"));
+    }
+
+    #[test]
+    fn public_query_readback_returns_only_equality_and_requires_unique_scoped_control() {
+        let script =
+            build_public_query_readback("https://example.org/search", "query", "example query");
+        assert!(script.contains("location.href!==origin"));
+        assert!(script.contains("matches.length!==1"));
+        assert!(script.contains("protectedField.test(attributes(el))"));
+        assert!(script.contains("getter.call(el)===expected"));
+        assert!(!script.contains("return el.value"));
+        assert!(!script.contains("dispatchEvent"));
     }
     #[test]
     fn type_script_refuses_noneditable_or_readonly_controls() {
@@ -731,21 +1065,60 @@ mod failure_recovery_execution_tests {
         assert!(script.contains("el.isContentEditable"));
         assert!(script.contains("el.tagName !== \"INPUT\""));
         assert!(script.contains("el.value !== VALUE"));
-        assert!(script.find("el.value !== VALUE").unwrap()
-            < script.rfind("return postResult(true, `Typed").unwrap());
-        assert!(script.find("el.textContent !== VALUE").unwrap()
-            < script.find("return postResult(true, `Typed into contenteditable").unwrap());
+        assert!(
+            script.find("el.value !== VALUE").unwrap()
+                < script.rfind("return postResult(true, `Typed").unwrap()
+        );
+        assert!(
+            script.find("el.textContent !== VALUE").unwrap()
+                < script
+                    .find("return postResult(true, `Typed into contenteditable")
+                    .unwrap()
+        );
+    }
+
+    #[test]
+    fn scroll_script_requires_actual_viewport_movement() {
+        let script = build_scroll_script(Uuid::new_v4(), 650);
+        let before = script
+            .find("const before = window.scrollY")
+            .expect("pre-scroll viewport capture missing");
+        let dispatch = script
+            .find("window.scrollBy")
+            .expect("scroll dispatch missing");
+        let after = script
+            .find("const after = window.scrollY")
+            .expect("post-scroll viewport capture missing");
+        let no_change = script
+            .find("after === before")
+            .expect("no-change rejection missing");
+        let success = script
+            .find("Observed scroll changed viewport")
+            .expect("verified scroll result missing");
+        assert!(before < dispatch && dispatch < after && after < no_change && no_change < success);
     }
 
     #[test]
     fn click_script_checks_disabled_controls_before_claiming_success() {
         let script = build_click_script(Uuid::new_v4(), "n_2");
-        let guard = script.find("el.matches(\":disabled\")").expect("Disabled-control guard missing");
-        let click = script.find("el.click();").expect("Click implementation missing");
-        let success = script.rfind("return postResult(true,").expect("Successful DOM click result missing");
-        let visual_click=script.find("el.dispatchEvent(new MouseEvent(\"click\",common))").expect("Visual click implementation missing");
-        let visual_success=script.find("return postResult(true,\"Visual coordinate click dispatched\")").expect("Successful visual click result missing");
-        let pointer_down=script.find("el.dispatchEvent(new PointerEvent(\"pointerdown\", common))").expect("Pointer dispatch missing");
+        let guard = script
+            .find("el.matches(\":disabled\")")
+            .expect("Disabled-control guard missing");
+        let click = script
+            .find("el.click();")
+            .expect("Click implementation missing");
+        let success = script
+            .rfind("return postResult(true,")
+            .expect("Successful DOM click result missing");
+        let visual_click = script
+            .find("el.dispatchEvent(new MouseEvent(\"click\",common))")
+            .expect("Visual click implementation missing");
+        let visual_success = script
+            .find("return postResult(true,\"Visual coordinate click dispatched\")")
+            .expect("Successful visual click result missing");
+        let pointer_down = script
+            .find("el.dispatchEvent(new PointerEvent(\"pointerdown\", common))")
+            .expect("Pointer dispatch missing");
         assert!(guard < pointer_down && guard < click && click < success &&
             guard < visual_click && visual_click < visual_success,
             "Disabled controls must be rejected before either click branch dispatches events or reports success");

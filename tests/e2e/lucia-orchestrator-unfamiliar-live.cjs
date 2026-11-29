@@ -19,6 +19,7 @@ const actionModel=selectedModel('LUCIA_TEST_ACTION_MODEL','qwen3.5:0.8b');
 const supervisorModel=selectedModel('LUCIA_TEST_SUPERVISOR_MODEL','lfm3:1.7b');
 const expected=(process.env.LUCIA_EXPECTED_HOSTS||'').split(',').map(s=>s.trim().toLowerCase()).filter(Boolean);
 const expectedSource=process.env.LUCIA_EXPECTED_SOURCE_URL||'';
+const expectedTopic=process.env.LUCIA_EXPECTED_TOPIC||'';
 const requireRecovery=process.env.LUCIA_REQUIRE_RECOVERY==='1';
 const port=Number(process.env.LUCIA_CDP_PORT||9696);
 const now=()=>new Date().toISOString();
@@ -54,11 +55,14 @@ async function main(){
  let taskTab;
  try{
    let ready=false;
-   for(let i=0;i<55;i++){
-     ready=await evaluate("Boolean(window.aetherBridge?.startLuciaSpecialistTask&&window.__TAURI__?.core?.invoke&&document.getElementById('newTabChatInput'))").catch(()=>false);
+   const uiDeadline=Date.now()+45000;
+   let uiState;
+   while(Date.now()<uiDeadline){
+     uiState=await evaluate("({readyState:document.readyState,bridge:typeof window.aetherBridge?.startLuciaSpecialistTask==='function',invoke:typeof window.__TAURI__?.core?.invoke==='function',input:Boolean(document.getElementById('newTabChatInput'))})").catch(()=>null);
+     ready=Boolean(uiState?.bridge&&uiState?.invoke&&uiState?.input);
      if(ready)break;await sleep(300);
    }
-   if(!ready)throw Error('Native chat input is not ready');
+   if(!ready){console.log('UI_STARTUP_DIAGNOSTIC',JSON.stringify(uiState));throw Error('Native chat input is not ready');}
    await evaluate(`(async()=>{
      window.__orchestratorProbe={launches:[],events:[]};
      const original=window.aetherBridge.startLuciaSpecialistTask;
@@ -152,6 +156,10 @@ async function main(){
        const want=new URL(expectedSource),got=new URL(f.url);
        const path=pathname=>pathname.split('/').filter(Boolean).join('/');
        const prefix=path(want.pathname),actual=path(got.pathname);
+       const namedLink=/\b(?:follow|click)\s+(?:the\s+)?(?:site\s+)?[^,.]+\s+link\b/i.test(goal);
+       // A named-link factual task needs the exact destination, not a child,
+       // sibling or the original entry page. Never accept query/fragment drift.
+       if(namedLink||expectedTopic)return got.origin===want.origin&&actual===prefix&&got.search===want.search&&got.hash===want.hash;
        return got.origin===want.origin&&(actual===prefix||actual.startsWith(prefix+'/'));
      }catch{return false}
    });
@@ -188,13 +196,18 @@ async function main(){
            String(f.quote).replaceAll('<','&lt;').replaceAll('>','&gt;').replace(/\r?\n/g,'\n> ')));
      }catch{};
    }
-   const passed=final.launches.length===1&&final.launches[0].goal===goal&&Boolean(runId)
+   // Held-out suite requires a single source-bound finding on the requested topic.
+   // This lexical check is additional to native independent evidence review, not a substitute.
+   const heldOutEvidenceVerified=!expectedTopic||(findings.length===1&&
+     report?.status==='evidence_checked'&&evidenceIndex>=0&&
+     expectedTopic.split('|').some(term=>term&&String(findings[0].quote||'').toLowerCase().includes(term.toLowerCase())));
+   const passed=heldOutEvidenceVerified&&final.launches.length===1&&final.launches[0].goal===goal&&Boolean(runId)
      &&finalStatus==='completed'&&Boolean(report)&&!missingHosts.length&&sourcePathVerified
      &&!paidUpgradeQuote&&!paidSummary&&!missingFreeProof.length&&!missingCapacityProof.length&&!incompleteSummary
      &&(!requiresReport||artifactReadbackVerified)
      &&modelProgressActions>0&&findings.length>0&&findings.every(f=>f.url&&f.quote&&f.claim)
      &&(problemIndex<0||recoveryVerified)&&(!requireRecovery||recoveryVerified);
-   console.log('ORCHESTRATOR_RESULT',JSON.stringify({passed,status:finalStatus,runId,actionModel,modelActions,modelProgressActions,actions:evs.filter(e=>e.kind==='agent:trace').length,errors,replans:replanCount,supervisorReviews,stalledObservations,specialistStages,failedActions,recoveryStages,requireRecovery,recoveryVerified,progress,lastFactDependencies,factDependencyHistory:factDependencyHistory.slice(-8),findings:findings.length,hosts,missingHosts,expectedSource,sourcePathVerified,paidUpgradeQuote,paidSummary,missingFreeProof,missingCapacityProof,incompleteSummary,requiresReport,artifactReadbackVerified,summary:report?.summary?.slice(0,500)}));
+   console.log('ORCHESTRATOR_RESULT',JSON.stringify({passed,status:finalStatus,runId,actionModel,modelActions,modelProgressActions,actions:evs.filter(e=>e.kind==='agent:trace').length,errors,replans:replanCount,supervisorReviews,stalledObservations,specialistStages,failedActions,recoveryStages,requireRecovery,recoveryVerified,progress,lastFactDependencies,factDependencyHistory:factDependencyHistory.slice(-8),findings:findings.length,hosts,missingHosts,expectedSource,sourcePathVerified,heldOutEvidenceVerified,paidUpgradeQuote,paidSummary,missingFreeProof,missingCapacityProof,incompleteSummary,requiresReport,artifactReadbackVerified,summary:report?.summary?.slice(0,500)}));
    if(!passed)throw Error('Native task failed one or more end-to-end criteria');
  }finally{
    try{await evaluate("window.__TAURI__.core.invoke('cancel_agent_run')")}catch{}

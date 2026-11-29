@@ -27,18 +27,18 @@
         <!-- macOS Traffic Lights -->
         <div class="flex items-center gap-2 group pl-0.5" role="group" aria-label="Window Controls">
           <button type="button" data-window-action="close" title="Close Browsphere" aria-label="Close Browsphere window" class="w-3 h-3 rounded-full bg-[#FF5F57] border border-[#E0443E] flex items-center justify-center text-[8px] text-black/65 font-bold">
-            <span class="opacity-0 group-hover:opacity-100 leading-none">×</span>
+            <svg class="window-control-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg>
           </button>
           <button type="button" data-window-action="minimize" title="Minimize Browsphere" aria-label="Minimize Browsphere window" class="w-3 h-3 rounded-full bg-[#FEBC2E] border border-[#D89E24] flex items-center justify-center text-[8px] text-black/65 font-bold">
-            <span class="opacity-0 group-hover:opacity-100 leading-none">−</span>
+            <svg class="window-control-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/></svg>
           </button>
           <button type="button" data-window-action="maximize" title="Maximize or restore" aria-label="Maximize or restore Browsphere window" class="w-3 h-3 rounded-full bg-[#28C840] border border-[#1AAB29] flex items-center justify-center text-[8px] text-black/65 font-bold">
-            <span class="opacity-0 group-hover:opacity-100 leading-none">+</span>
+            <svg class="window-control-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14v14H5z"/></svg>
           </button>
         </div>
 
         <!-- Sidebar Toggle (⌘⇧L) -->
-        <button type="button" data-action="toggle-sidebar" title="Show/Hide Sidebar (⌘⇧L)" class="tb-btn ml-1 p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition flex items-center gap-1 opacity-80 hover:opacity-100">
+        <button type="button" data-action="toggle-sidebar" title="Show/Hide Sidebar (⌘⇧L)" class="tb-btn ml-1 p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition flex items-center gap-1 opacity-80 hover:opacity-100" aria-label="Show/Hide Sidebar (⌘⇧L)">
           <svg class="w-[18px] h-[18px]" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24">
             <rect x="3" y="4" width="18" height="16" rx="3" />
             <line x1="9" y1="4" x2="9" y2="20" />
@@ -47,12 +47,12 @@
 
         <!-- Back / Forward History Navigation -->
         <div class="flex items-center gap-0.5">
-          <button type="button" id="btnHistoryBack" data-action="history-back" title="Back" class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition disabled:opacity-30 disabled:pointer-events-none">
+          <button type="button" id="btnHistoryBack" data-action="history-back" title="Back" class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition disabled:opacity-30 disabled:pointer-events-none" aria-label="Back">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7" />
             </svg>
           </button>
-          <button type="button" id="btnHistoryForward" data-action="history-forward" title="Forward" class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition disabled:opacity-30 disabled:pointer-events-none">
+          <button type="button" id="btnHistoryForward" data-action="history-forward" title="Forward" class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition disabled:opacity-30 disabled:pointer-events-none" aria-label="Forward">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" />
             </svg>
@@ -60,21 +60,21 @@
         </div>
 
         <!-- Home / Start Page Button -->
-        <button type="button" data-action="go-home" title="Homepage / Start Page" class="tb-btn hidden md:flex p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-75 hover:opacity-100">
+        <button type="button" data-action="go-home" title="Homepage / Start Page" class="tb-btn hidden md:flex p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-75 hover:opacity-100" aria-label="Homepage / Start Page">
           <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M3 10.5L12 3l9 7.5V20a1 1 0 01-1 1h-5.5v-6h-5v6H4a1 1 0 01-1-1v-9.5z" />
           </svg>
         </button>
 
         <!-- Private Browsing Toggle -->
-        <button type="button" id="toolbarPrivateBtn" data-action="toggle-private" title="Toggle Private Browsing" class="tb-btn hidden lg:flex p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-75 hover:opacity-100">
+        <button type="button" id="toolbarPrivateBtn" data-action="toggle-private" title="Toggle Private Browsing" class="tb-btn hidden lg:flex p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-75 hover:opacity-100" aria-label="Toggle Private Browsing">
           <svg class="w-4 h-4 text-purple-500" fill="none" stroke="currentColor" stroke-width="1.85" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
           </svg>
         </button>
 
         <!-- Light / Dark Appearance Toggle -->
-        <button type="button" data-action="toggle-theme" title="Toggle Light / Dark Appearance" class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100">
+        <button type="button" data-action="toggle-theme" title="Toggle Light / Dark Appearance" class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100" aria-label="Toggle Light / Dark Appearance">
           <svg id="themeIconSun" class="w-4 h-4 hidden" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
             <circle cx="12" cy="12" r="4" />
             <path stroke-linecap="round" d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
@@ -100,7 +100,7 @@
               data-target="privacyPopover"
               title="Privacy Report — 14 Trackers Prevented"
               class="p-1 rounded-md hover:bg-black/5 dark:hover:bg-white/10 text-[#007AFF] transition shrink-0 flex items-center gap-1"
-            >
+             aria-label="Privacy Report — 14 Trackers Prevented">
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M12 3l7 4v5c0 5-3.5 8.5-7 9-3.5-.5-7-4-7-9V7l7-4z" />
               </svg>
@@ -153,7 +153,7 @@
               data-action="reload-page"
               title="Reload Page (⌘R)"
               class="p-1 rounded-md hover:bg-black/5 dark:hover:bg-white/10 opacity-65 hover:opacity-100 transition shrink-0"
-            >
+             aria-label="Reload Page (⌘R)">
               <svg id="reloadIcon" class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h5M20 20v-5h-5M20.49 9A9 9 0 005.64 5.64L4 7m16 10l-1.64 1.36A9 9 0 013.51 15" />
               </svg>
@@ -190,7 +190,7 @@
           data-target="sharePopover"
           title="Share"
           class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100"
-        >
+         aria-label="Share">
           <svg class="w-[17px] h-[17px]" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M4 12v7a2 2 0 002 2h12a2 2 0 002-2v-7M16 6l-4-4-4 4M12 2v13" />
           </svg>
@@ -202,7 +202,7 @@
           data-action="new-tab"
           title="New Tab (⌘T)"
           class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100"
-        >
+         aria-label="New Tab (⌘T)">
           <svg class="w-[17px] h-[17px]" fill="none" stroke="currentColor" stroke-width="1.85" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M12 5v14M5 12h14" />
           </svg>
@@ -215,7 +215,7 @@
           data-target="downloadsPopover"
           title="Show Downloads"
           class="tb-btn relative p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100"
-        >
+         aria-label="Show Downloads">
           <svg class="w-[17px] h-[17px]" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
             <circle cx="12" cy="12" r="9" stroke-opacity="0.35" />
             <path stroke-linecap="round" stroke-linejoin="round" d="M12 8v8m0 0l-3-3m3 3l3-3" />
@@ -229,7 +229,7 @@
           data-action="toggle-tab-overview"
           title="Show Tab Overview (⌘⇧\)"
           class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100"
-        >
+         aria-label="Show Tab Overview (⌘⇧\)">
           <svg class="w-[17px] h-[17px]" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24">
             <rect x="4" y="4" width="6.5" height="6.5" rx="1.5" />
             <rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5" />
@@ -245,7 +245,7 @@
           data-action="toggle-inspector"
           title="Show Web Inspector (⌥⌘I)"
           class="tb-btn hidden p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 text-amber-500 transition"
-        >
+         aria-label="Show Web Inspector (⌥⌘I)">
           <svg class="w-[17px] h-[17px]" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M8 9l3 3-3 3m5 0h3M5 20h14a2 2 0 002-2V6a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
           </svg>
@@ -258,7 +258,7 @@
           data-pane="general"
           title="Browsphere Settings (⌘,)"
           class="tb-btn p-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 transition opacity-80 hover:opacity-100"
-        >
+         aria-label="Browsphere Settings (⌘,)">
           <svg class="w-[17px] h-[17px]" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
             <circle cx="12" cy="12" r="3" />
@@ -322,10 +322,10 @@
         />
         <span id="findMatchCounter" class="text-[11px] opacity-55 font-mono">0/0</span>
       </div>
-      <button type="button" data-action="find-step" data-delta="-1" class="p-1 rounded hover:bg-black/10 dark:hover:bg-white/10" title="Previous Match">
+      <button type="button" data-action="find-step" data-delta="-1" class="p-1 rounded hover:bg-black/10 dark:hover:bg-white/10" title="Previous Match" aria-label="Previous Match">
         <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7"/></svg>
       </button>
-      <button type="button" data-action="find-step" data-delta="1" class="p-1 rounded hover:bg-black/10 dark:hover:bg-white/10" title="Next Match">
+      <button type="button" data-action="find-step" data-delta="1" class="p-1 rounded hover:bg-black/10 dark:hover:bg-white/10" title="Next Match" aria-label="Next Match">
         <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></svg>
       </button>
       <button type="button" data-action="close-find" class="px-2 py-1 rounded hover:bg-black/10 dark:hover:bg-white/10 font-medium">Done</button>
@@ -479,7 +479,7 @@
             <button type="button" data-action="nt-new-chat" title="New chat" class="px-2 py-1 rounded-md text-[11.5px] font-medium hover:bg-black/5 dark:hover:bg-white/10 transition">
               New chat
             </button>
-            <button type="button" data-action="toggle-nt-history" title="Close" class="p-1 rounded-md opacity-60 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10 transition">
+            <button type="button" data-action="toggle-nt-history" title="Close" class="p-1 rounded-md opacity-60 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10 transition" aria-label="Close">
               <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
               </svg>
@@ -542,18 +542,18 @@
           </div>
 
           <div class="flex items-center gap-0.5 shrink-0">
-            <button type="button" data-action="reset-chat-window" title="Dock / Reset Position & Size" class="p-1 rounded-md opacity-60 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10 transition">
+            <button type="button" data-action="reset-chat-window" title="Dock / Reset Position & Size" class="p-1 rounded-md opacity-60 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10 transition" aria-label="Dock / Reset Position & Size">
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24">
                 <rect x="3" y="4" width="18" height="16" rx="2.5" />
                 <rect x="12" y="6.5" width="6.5" height="6.5" rx="1" fill="currentColor" fill-opacity="0.25" />
               </svg>
             </button>
-            <button type="button" data-action="clear-chat" title="New Thread" class="p-1 rounded-md opacity-60 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10 transition">
+            <button type="button" data-action="clear-chat" title="New Thread" class="p-1 rounded-md opacity-60 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10 transition" aria-label="New Thread">
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16m8-8H4" />
               </svg>
             </button>
-            <button type="button" data-action="close-popovers" title="Close (Esc)" class="p-1 rounded-md opacity-60 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10 transition">
+            <button type="button" data-action="close-popovers" title="Close (Esc)" class="p-1 rounded-md opacity-60 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10 transition" aria-label="Close (Esc)">
               <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
               </svg>
@@ -578,7 +578,7 @@
               data-action="toggle-voice"
               title="Voice Dictation"
               class="p-1.5 rounded-lg opacity-70 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10 transition flex items-center justify-center"
-            >
+             aria-label="Voice Dictation">
               <svg id="voiceMicSvg" class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z" />
                 <path stroke-linecap="round" stroke-linejoin="round" d="M19 10v2a7 7 0 01-14 0v-2M12 19v4M8 23h8" />
@@ -590,7 +590,7 @@
                 <span class="voice-bar w-[2px] bg-[#FF2D55] rounded-full"></span>
               </div>
             </button>
-            <button type="submit" title="Send" class="w-6 h-6 rounded-lg bg-[#007AFF] text-white flex items-center justify-center hover:brightness-110 transition shrink-0">
+            <button type="submit" title="Send" class="w-6 h-6 rounded-lg bg-[#007AFF] text-white flex items-center justify-center hover:brightness-110 transition shrink-0" aria-label="Send">
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M12 5l7 7-7 7" />
               </svg>

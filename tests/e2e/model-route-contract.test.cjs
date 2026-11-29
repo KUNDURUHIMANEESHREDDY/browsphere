@@ -20,12 +20,17 @@ test('namespaced model IDs and exact provider labels are preserved',()=>{
 
 const route='Browser Agent / ollama:qwen3.5:0.8b';
 const trace=(type,outcome='confirmed',model_route=route)=>({payload:{action:{type},outcome,model_route}});
-test('completion, scroll, dispatch-only and denied actions cannot prove model progress',()=>{
+test('completion, dispatch-only and denied actions cannot prove model progress',()=>{
   assert.deepEqual(countConfirmedModelActions([
-    trace('complete'),trace('scroll'),trace('navigate','ok'),trace('click','denied'),
+    trace('complete'),trace('scroll','ok'),trace('navigate','ok'),trace('click','denied'),
     trace('click','unverified'),trace('navigate','confirmed','Browser Agent / native:route'),
     trace('click','confirmed',route+'-stale')
-  ],'ollama','qwen3.5:0.8b'),{chosen:1,progress:0});
+  ],'ollama','qwen3.5:0.8b'),{chosen:2,progress:0});
+});
+test('a scroll counts only after native postcondition confirmation',()=>{
+  assert.deepEqual(countConfirmedModelActions([
+    trace('scroll','confirmed'),trace('scroll','ok')
+  ],'ollama','qwen3.5:0.8b'),{chosen:2,progress:1});
 });
 test('only trusted native effect confirmations count as progress',()=>{
   assert.deepEqual(countConfirmedModelActions([

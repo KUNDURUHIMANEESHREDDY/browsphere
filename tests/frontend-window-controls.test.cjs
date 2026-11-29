@@ -106,3 +106,30 @@ test('HTML shell and Tauri permissions are wired to native controls', () => {
     assert.ok(cap.permissions.includes(permission), permission);
   }
 });
+
+test('native bridge observes the actual settings modal and excludes tabs from dragging', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const bridge = fs.readFileSync(path.join(__dirname, '../ui/public/src/tauri-bridge.js'), 'utf8');
+  const html = fs.readFileSync(path.join(__dirname, '../ui/public/index.html'), 'utf8');
+  assert.match(html, /id="browsphereSettingsModal"/);
+  assert.doesNotMatch(bridge, /safariSettingsModal/);
+  assert.equal((bridge.match(/'browsphereSettingsModal'/g) || []).length, 2);
+  assert.match(bridge, /closest\('[^']*\[data-action\][^']*\[role=tab\]/);
+  assert.doesNotMatch(bridge, /btns\[\d\]\.addEventListener\('click'/);
+  for (const action of ['close', 'minimize', 'maximize']) {
+    assert.match(html, new RegExp('data-window-action="' + action + '"[^>]*>\\s*<svg'));
+  }
+});
+
+test('window controls prefer coordinated Rust lifecycle commands', async () => {
+  const calls = [];
+  const native = controls.nativeWindow({__TAURI__: {
+    core: {invoke: async name => calls.push(name)},
+    window: {getCurrentWindow: () => { throw Error('generic window API must not be used'); }}
+  }});
+  for (const action of ['minimize', 'maximize', 'close']) {
+    assert.equal(await controls.perform(native, action), true);
+  }
+  assert.deepEqual(calls, ['window_minimize', 'window_toggle_maximize', 'window_close']);
+});

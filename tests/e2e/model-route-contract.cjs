@@ -8,7 +8,7 @@ function traceRouteMatchesModel(route, provider, model) {
     .some(part=>part===expected || part.startsWith(expected+' '));
 }
 // The native trace's "ok" is dispatch success, not an observed effect.
-const browserActions=new Set(['navigate','click','type_text','press_key','select_option','set_checked']);
+const browserActions=new Set(['navigate','click','type_text','press_key','select_option','set_checked','scroll']);
 function countConfirmedModelActions(traces,provider,model){
   let chosen=0,progress=0;
   for(const event of traces||[]){

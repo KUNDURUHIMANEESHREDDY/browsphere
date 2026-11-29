@@ -2838,12 +2838,21 @@
         } else if (url.indexOf('browsphere://') === 0) {
           inner = '<circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5 5-2z"/>';
         } else {
-          var host = tabHostOf(url);
-          var letter = (host.match(/[a-z0-9]/i) || ['•'])[0].toUpperCase();
-          var hash = 2166136261;
-          for (var i = 0; i < host.length; i++) { hash ^= host.charCodeAt(i); hash = Math.imul(hash, 16777619) >>> 0; }
-          hash = hash % 360;
-          return '<span class="tt-glyph tt-mono" style="--h:' + hash + '" aria-hidden="true">' + esc(letter) + '</span>';
+          // Only public HTTPS tabs may request a conventional first-party favicon.
+          // Private tabs never trigger a separate shell network request.
+          var fallback = svgOpen + '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 010 18M12 3a15 15 0 000 18"/>' + '</svg>';
+          var iconUrl = '';
+          try {
+            var parsed = new URL(url);
+            if (!isPrivateMode && !tab.privateContext && parsed.protocol === 'https:' &&
+                !parsed.username && !parsed.password && parsed.hostname.includes('.') &&
+                !/^\d|^\[|\.local$|\.localhost$|\.internal$/i.test(parsed.hostname)) {
+              iconUrl = parsed.origin + '/favicon.ico';
+            }
+          } catch (_) {}
+          if (!iconUrl) return '<span class="tt-glyph" aria-hidden="true">' + fallback + '</span>';
+          return '<span class="tt-glyph tt-favicon" aria-hidden="true">' + fallback +
+            '<img class="tt-favicon-img" src="' + esc(iconUrl) + '" alt="" referrerpolicy="no-referrer" decoding="async"></span>';
         }
         return '<span class="tt-glyph" aria-hidden="true">' + svgOpen + inner + '</svg></span>';
       }
