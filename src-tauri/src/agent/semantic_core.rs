@@ -122,9 +122,16 @@ pub fn relevant_link(goal:&str,page:&DomSnapshot,target:&str)->bool{
 }
 /// Required sources constitute a run-local, observation-backed checklist.
 #[derive(Default)]
-pub struct ObjectiveLedger{required:Vec<url::Url>,observed:HashSet<String>,attempts:HashMap<String,u8>}
+pub struct ObjectiveLedger{
+    required:Vec<url::Url>,observed:HashSet<String>,attempts:HashMap<String,u8>,
+    allow_observed_guide_lesson:bool,
+}
 impl ObjectiveLedger{
-    pub fn new(goal:&str)->Self{Self{required:super::deliberation::explicit_research_sources(goal),..Self::default()}}
+    pub fn new(goal:&str)->Self{Self{
+        required:super::deliberation::explicit_research_sources(goal),
+        allow_observed_guide_lesson:super::evidence_verifier::broad_source_recommendation(goal),
+        ..Self::default()
+    }}
     pub fn observe(&mut self,evidence:&[super::orchestrator::SourceEvidence]){
         self.observed=self.required.iter().filter(|u|super::deliberation::source_observed(u,evidence)).map(|u|u.to_string()).collect();
     }
@@ -133,7 +140,14 @@ impl ObjectiveLedger{
     }
     pub fn attempted(&mut self,url:&str){let count=self.attempts.entry(url.into()).or_default();*count=count.saturating_add(1);}
     pub fn permitted_destination(&self,target:&str)->bool{
-        url::Url::parse(target).ok().is_some_and(|u|self.required.contains(&u))
+        let Ok(u)=url::Url::parse(target)else{return false};
+        if self.required.contains(&u){return true;}
+        // Never follow a lesson before reaching the exact requested guide.
+        // Only one direct HTTPS descendant of that observed guide is eligible;
+        // an observed link and the normal native action policy remain required.
+        self.allow_observed_guide_lesson && self.required.len()==1 &&
+            self.observed.contains(self.required[0].as_str()) &&
+            super::evidence_verifier::guide_descendant(&self.required[0],&u)
     }
     pub fn counts(&self)->(usize,usize){(self.observed.len(),self.required.len())}
     pub fn active(&self)->bool{!self.required.is_empty()}
@@ -379,6 +393,35 @@ mod tests{
   assert!(budget.permits(goal,&format!("{root}decorative/"),&BrowserAction::Scroll{delta_y:400}));
   assert!(budget.permits(goal,&format!("{root}decorative/"),&BrowserAction::Complete{summary:"Require evidence".into()}));
   assert!(budget.permits("Explore unrelated public docs",root,&third));
+ }
+ #[test]fn observed_guide_lesson_requires_exact_source_first_and_same_origin(){
+  let goal="Visit https://web.dev/learn/accessibility and report one specific recommendation from the official Learn Accessibility guide, citing a supporting passage from that exact website.";
+  let guide="https://web.dev/learn/accessibility";
+  let lesson="https://web.dev/learn/accessibility/measure";
+  let mut ledger=ObjectiveLedger::new(goal);
+  assert!(ledger.permitted_destination(guide));
+  assert!(!ledger.permitted_destination(lesson),
+    "A lesson must not bypass acquisition of the exact requested guide");
+  ledger.observe(&[super::super::orchestrator::SourceEvidence{
+    url:guide.into(),title:"Learn Accessibility".into(),
+    excerpt:"This course introduces public accessibility guides.".into()
+  }]);
+  assert!(ledger.complete());
+  assert!(ledger.permitted_destination(lesson));
+  for disallowed in [
+    "https://web.dev/learn/accessibility-other",
+    "https://web.dev/learn/accessibility/measure/nested",
+    "https://web.dev/learn/accessibility/measure?tracking=1",
+    "https://web.dev.evil.test/learn/accessibility/measure",
+    "http://web.dev/learn/accessibility/measure",
+  ]{assert!(!ledger.permitted_destination(disallowed),"{disallowed}");}
+  let w3c="Visit https://www.w3.org/WAI/tutorials/images/ and report one specific recommendation for informative images, citing a supporting passage from the exact page.";
+  let mut strict=ObjectiveLedger::new(w3c);
+  strict.observe(&[super::super::orchestrator::SourceEvidence{
+    url:"https://www.w3.org/WAI/tutorials/images/".into(),
+    title:"Images tutorial".into(),excerpt:"Guide describes informative image text".into()
+  }]);
+  assert!(!strict.permitted_destination("https://www.w3.org/WAI/tutorials/images/informative/"));
  }
  #[test]fn route_ledger_bounds_revisits_and_failed_transitions_without_blocking_new_pages(){
   let mut ledger=RouteLedger::default();

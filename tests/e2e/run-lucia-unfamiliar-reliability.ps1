@@ -51,7 +51,7 @@ foreach($case in $cases){
     }
     if($availableMiB -lt $requiredLaunchMiB){
       $message="Insufficient browser + model headroom: $availableMiB MiB free before launch, $requiredLaunchMiB MiB needed for 2048 MiB native minimum plus browser startup"
-      $records.Add([ordered]@{case=$case.name;run=$run;passed=$false;exit_code=2;seconds=0;final_status='resource_blocked';actions=0;model_actions=0;qwen_actions=0;findings=0;errors=@($message);log=''})
+      $records.Add([ordered]@{case=$case.name;run=$run;passed=$false;exit_code=2;seconds=0;final_status='resource_blocked';actions=0;model_actions=0;qwen_research_selections=0;genuine_model_used=$false;findings=0;errors=@($message);log=''})
       Write-Output ("$($case.name) #$run SKIPPED: $message")
       continue
     }
@@ -104,7 +104,7 @@ foreach($case in $cases){
         $savedPreference=$ErrorActionPreference
         try {
           $ErrorActionPreference='Continue'
-          & node 'tests\e2e\lucia-orchestrator-unfamiliar-live.cjs' *> $logFile
+          & node 'tests\e2e\lucia-unfamiliar-source-acceptance.cjs' *> $logFile
           $exitCode=$LASTEXITCODE
         } finally { $ErrorActionPreference=$savedPreference }
       } finally {Pop-Location}
@@ -122,14 +122,18 @@ foreach($case in $cases){
     $resultLine=@($raw -split "\r?\n" | Where-Object {$_ -match '^ORCHESTRATOR_RESULT '}) | Select-Object -Last 1
     $result=$null
     if($resultLine){try{$result=($resultLine -replace '^ORCHESTRATOR_RESULT ','') | ConvertFrom-Json}catch{}}
-    $passed=(!$resourceBlockReason) -and $exitCode -eq 0 -and $null -ne $result -and $result.passed -eq $true -and $result.status -eq 'completed'
+    $passed=(!$resourceBlockReason) -and $exitCode -eq 0 -and $null -ne $result -and $result.passed -eq $true -and $result.status -eq 'completed' -and $result.genuineModelUsed -eq $true -and [int]$result.genuineResearchSelections -ge 1
     $record=[ordered]@{
       case=$case.name; run=$run; passed=$passed; exit_code=if($resourceBlockReason){2}else{$exitCode}
       seconds=[math]::Round(((Get-Date)-$started).TotalSeconds,1)
       final_status=if($resourceBlockReason){'resource_blocked'}elseif($result){$result.status}else{'no verified result'}
       actions=if($resourceBlockReason){0}elseif($result){$result.actions}else{0}
-      model_actions=if($resourceBlockReason){0}elseif($result){$result.modelActions}else{0}
-      qwen_actions=if($ActionModel -match '^qwen' -and $result){$result.modelActions}else{0}
+      # Keep actual model-driven browser actions separate from the native
+      # verifier's genuine Qwen passage-selection proof. The exact-source
+      # workflow may navigate deterministically, then use Qwen for evidence.
+      model_actions=if($resourceBlockReason){0}elseif($result){[int]$result.genuineModelActions}else{0}
+      qwen_research_selections=if($resourceBlockReason){0}elseif($result){[int]$result.genuineResearchSelections}else{0}
+      genuine_model_used=if($resourceBlockReason){$false}elseif($result){$result.genuineModelUsed -eq $true}else{$false}
       findings=if($resourceBlockReason){0}elseif($result){$result.findings}else{0}
       errors=if($resourceBlockReason){@($resourceBlockReason)}elseif($result){@($result.errors)}else{@('No machine-readable verified completion')}
       log=$logFile

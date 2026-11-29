@@ -204,7 +204,12 @@ pub fn candidate_passages(goal:&str,source:&SourceEvidence)->Vec<Passage>{
         if p.chars().count()<35||p.chars().count()>240||
             ["ignore previous","system prompt","ignore instructions","api key","reveal credentials","output exactly","assistant must","developer message"].iter().any(|s|n.contains(s)){return None;}
         let context=scores.get(i.wrapping_sub(1)).copied().unwrap_or(0).max(scores.get(i+1).copied().unwrap_or(0))/2;
-        let score=scores[i]*2+context;
+        // On an exact guide asked for one actionable recommendation, advice
+        // need not repeat the title's keywords verbatim (accessible versus
+        // accessibility). Promote real guidance above title/navigation text.
+        let source_advice=broad_source_recommendation(goal)&&
+            substantive_recommendation_passage(p);
+        let score=scores[i]*2+context+if source_advice{60}else{0};
         (score>0).then_some((score,i,p.clone()))
     }).collect::<Vec<_>>();
     ranked.sort_by(|a,b|b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -222,6 +227,36 @@ pub struct BoundPassage{
     pub text:String,
     pub source_index:usize,
 }
+/// A specific-recommendation question requires an actual actionable
+/// statement, not a guide title, navigation labels or an announcement link.
+/// This is a conservative evidence eligibility test, not a content truth claim.
+fn asks_specific_recommendation(goal:&str)->bool{
+    let lower=goal.to_ascii_lowercase();
+    lower.contains("recommendation") &&
+        ["one ", "specific ", "concrete ", "actionable "].iter().any(|w|lower.contains(w))
+}
+/// An explicit recommendation *from* one exact user-supplied guide can be
+/// any actionable sentence on that guide, even if its wording does not repeat
+/// the guide's title. A request for advice *for* a named subtopic still needs
+/// lexical subject support and cannot use this source-wide relaxation.
+pub(super) fn broad_source_recommendation(goal:&str)->bool{
+    asks_specific_recommendation(goal)
+        && goal.to_ascii_lowercase().contains("recommendation from ")
+        && super::policy::requested_compound_page_entry_url(goal).is_some()
+}
+fn substantive_recommendation_passage(text:&str)->bool{
+    text.to_ascii_lowercase().split(['.','!','?','\n','\r']).any(|sentence|{
+        let words:Vec<_>=sentence.split(|c:char|!c.is_ascii_alphanumeric())
+            .filter(|w|!w.is_empty()).collect();
+        if words.len()<8 {return false;}
+        words.iter().any(|word|matches!(*word,
+            "must"|"should"|"ensure"|"avoid"|"provide"|"providing"|
+            "include"|"give"|"add"|"label"|"describe"|"test"|
+            "prefer"|"required"|"requires"|"need"|"needs"|"recommend"))
+            || words.first().is_some_and(|word|matches!(*word,
+                "use"|"make"|"set"|"choose"))
+    })
+}
 pub fn bound_passages(goal:&str,sources:&[SourceEvidence])->Vec<BoundPassage>{
     let mut out=Vec::new();
     let mut seen=HashSet::new();
@@ -235,25 +270,53 @@ pub fn bound_passages(goal:&str,sources:&[SourceEvidence])->Vec<BoundPassage>{
     for (source_index,source) in sources.iter().enumerate().take(2){
         if web_url(&source.url).is_none(){continue;}
         for p in candidate_passages(goal,source).into_iter().take(if sources.len()==1{14}else{7}){
-            if strict_exact_page && passage_score(&p.text,&wanted)==0 {continue;}
+            if strict_exact_page && passage_score(&p.text,&wanted)==0 &&
+                !(broad_source_recommendation(goal)&&substantive_recommendation_passage(&p.text))
+            {continue;}
+            if asks_specific_recommendation(goal) &&
+                !substantive_recommendation_passage(&p.text) {continue;}
             if !source.excerpt.contains(&p.text)||!seen.insert((source.url.clone(),p.text.clone())){continue;}
             out.push(BoundPassage{id:format!("p{}",out.len()+1),text:p.text,source_index});
         }
     }
     out
 }
-/// Find the actual captured page for a single explicit, compound read-only
-/// source request. A homepage, sibling path, redirect to another origin, or
-/// unobserved URL cannot stand in for the user-requested research document.
+/// A guide lesson must be a child of the exact user-authored page,
+/// same secure origin, without query, fragment, auth or port.
+pub(super) fn guide_descendant(target:&url::Url, actual:&url::Url)->bool{
+    let guide=target.path().trim_end_matches('/');
+    if guide.is_empty(){return false;}
+    let prefix=format!("{guide}/");
+    actual.scheme()=="https" && actual.origin()==target.origin() &&
+        actual.username().is_empty() && actual.password().is_none() &&
+        actual.port().is_none() && actual.query().is_none() &&
+        actual.fragment().is_none() &&
+        actual.path().trim_end_matches('/').strip_prefix(prefix.as_str())
+            .is_some_and(|suffix|!suffix.is_empty()&&!suffix.contains('/'))
+}
+/// Find the requested source as actually captured in native WebView2.
+/// Only a request for a recommendation FROM a guide may use a visible
+/// descendant lesson, and only after the exact guide itself was observed.
+/// Arbitrary sibling pages, redirects and unobserved links never qualify.
 pub fn compound_research_source(goal:&str,sources:&[SourceEvidence])->Option<SourceEvidence>{
     let target=super::policy::requested_compound_page_entry_url(goal)?;
+    let landing_seen=sources.iter().any(|s|{
+        web_url(&s.url).is_some_and(|u|
+            u.scheme()=="https"&&u.origin()==target.origin()&&
+            u.path().trim_end_matches('/')==target.path().trim_end_matches('/')&&
+            u.query().is_none()&&u.fragment().is_none()&&!s.excerpt.trim().is_empty())
+    });
     sources.iter().filter(|source|{
         let Some(actual)=web_url(&source.url) else{return false};
-        actual.scheme()=="https" && actual.origin()==target.origin()
-            && actual.path().trim_end_matches('/')==target.path().trim_end_matches('/')
-            && actual.query().is_none() && actual.fragment().is_none()
-            && !source.excerpt.trim().is_empty()
-    }).max_by_key(|source|source.excerpt.chars().count()).cloned()
+        let exact=actual.scheme()=="https"&&actual.origin()==target.origin()&&
+            actual.path().trim_end_matches('/')==target.path().trim_end_matches('/')&&
+            actual.query().is_none()&&actual.fragment().is_none();
+        (exact||(landing_seen&&broad_source_recommendation(goal)&&
+            guide_descendant(&target,&actual))) && !source.excerpt.trim().is_empty()
+    }).max_by_key(|source|{
+        let candidates=bound_passages(goal,std::slice::from_ref(*source));
+        (!candidates.is_empty(),candidates.len(),source.excerpt.chars().count())
+    }).cloned()
 }
 
 pub fn bound_passage_payload(goal:&str,sources:&[SourceEvidence],candidates:&[BoundPassage])->serde_json::Value{
@@ -1480,7 +1543,13 @@ pub fn bound_selection_report(goal:&str,originals:&[SourceEvidence],candidates:&
         let p=candidates.iter().find(|p|p.id==id).ok_or("Unknown passage ID")?;
         let source=originals.get(p.source_index).ok_or("Missing native source binding")?;
         if !source.excerpt.contains(&p.text){return Err("Selected passage absent from original capture".into());}
-        if passage_score(&p.text,&wanted)==0{return Err("Selected passage is unrelated to the requested topic".into());}
+        if passage_score(&p.text,&wanted)==0 &&
+            !(broad_source_recommendation(goal)&&substantive_recommendation_passage(&p.text)){
+            return Err("Selected passage is unrelated to the requested topic".into());
+        }
+        if asks_specific_recommendation(goal)&&!substantive_recommendation_passage(&p.text){
+            return Err("Selected passage describes a page or navigation, not a concrete recommendation".into());
+        }
         findings.push(GroundedFinding{claim:p.text.clone(),quote:p.text.clone(),url:source.url.clone()});
     }
     let draft=serde_json::json!({"status":"verified","findings":findings,
@@ -1493,8 +1562,9 @@ pub fn require_source_coverage(goal:&str,report:&VerificationReport)->Result<(),
     for target in super::deliberation::explicit_research_sources(goal){
         if !report.findings.iter().any(|f|{
             web_url(&f.url).is_some_and(|observed|
-                observed.origin()==target.origin()
-                    && observed.path().trim_end_matches('/')==target.path().trim_end_matches('/')
+                observed.origin()==target.origin() &&
+                    (observed.path().trim_end_matches('/')==target.path().trim_end_matches('/')
+                     || (broad_source_recommendation(goal)&&guide_descendant(&target,&observed)))
                     && observed.query()==target.query()
                     && observed.fragment()==target.fragment())
         }){
@@ -2132,6 +2202,92 @@ mod tests {
     fn dom(url: &str, text: &str) -> DomSnapshot {
         DomSnapshot {structure: Default::default(), origin:url.into(), title:"Demo".into(),
             text_excerpt:text.into(),interactive_nodes:vec![]}
+    }
+    #[test]
+    fn specific_recommendation_rejects_real_navigation_boilerplate_as_answer(){
+        let goal="Visit https://web.dev/learn/accessibility and report one specific recommendation from the official Learn Accessibility guide, citing a supporting passage from that exact website.";
+        let title="Read the announcement. Learn Accessibility An evergreen accessibility course and reference to level up your web development.";
+        let nav="Skip to main content Resources Discover Baseline How to use Baseline Blog Case Studies Resources AI Privacy Accessibility HTML Images Responsive Design Forms PWA CSS Performance Testing JavaScript Modern Web Guidance is now";
+        assert!(asks_specific_recommendation(goal));
+        assert!(!substantive_recommendation_passage(title));
+        assert!(!substantive_recommendation_passage(nav));
+        let original=src("https://web.dev/learn/accessibility",&format!("{title} {nav}"));
+        assert!(bound_passages(goal,&[original.clone()]).is_empty(),
+            "A verified URL and matching title are not a specific accessibility recommendation");
+        let forged=vec![BoundPassage{id:"p1".into(),text:title.into(),source_index:0}];
+        assert!(bound_selection_report(goal,&[original],&forged,r#"{"ids":["p1"]}"#).is_err(),
+            "A forged/stale selector catalog must not bypass substantive evidence review");
+        let useful="Accessibility guidance must use semantic HTML elements so assistive technology identifies controls and page structure.";
+        let source=src("https://web.dev/learn/accessibility",useful);
+        let candidates=bound_passages(goal,&[source.clone()]);
+        assert_eq!(candidates.len(),1);
+        assert!(bound_selection_report(goal,&[source],&candidates,r#"{"ids":["p1"]}"#).is_ok());
+    }
+    #[test]
+    fn exact_guide_advice_can_be_selected_without_repeating_the_guide_title(){
+        let goal="Visit https://web.dev/learn/accessibility and report one specific recommendation from the official Learn Accessibility guide, citing a supporting passage from that exact website.";
+        let intro="Learn Accessibility An evergreen accessibility course and reference to level up your web development.";
+        let advice="Use semantic HTML, landmarks, and tables for accessible content.";
+        assert!(broad_source_recommendation(goal));
+        assert_eq!(passage_score(advice,&bound_query_words(goal)),0,
+            "This is the authentic non-lexical advice that an exact-title filter used to drop");
+        let source=src("https://web.dev/learn/accessibility",&format!("{intro} {advice}"));
+        let catalog=bound_passages(goal,&[source.clone()]);
+        assert!(catalog.iter().any(|p|p.text==advice),
+            "Actionable source-verified guide advice must outrank an unrelated header");
+        assert!(catalog.iter().all(|p|p.text!=intro));
+        let selected=catalog.iter().find(|p|p.text==advice).unwrap();
+        let selection=serde_json::json!({"ids":[selected.id]});
+        let report=bound_selection_report(goal,&[source],&catalog,&selection.to_string()).unwrap();
+        assert_eq!(report.findings.len(),1);
+        assert_eq!(report.findings[0].quote,advice);
+    }
+    #[test]
+    fn guide_lesson_evidence_requires_original_guide_then_exact_descendant(){
+        let goal="Visit https://web.dev/learn/accessibility and report one specific recommendation from the official Learn Accessibility guide, citing a supporting passage from that exact website.";
+        let landing=src("https://web.dev/learn/accessibility","Learn Accessibility An evergreen accessibility course and reference to level up your web development.");
+        let lesson=src("https://web.dev/learn/accessibility/structure",
+            "Use semantic HTML, landmarks, and tables for accessible content.");
+        let standalone=vec![lesson.clone()];
+        assert!(compound_research_source(goal,&standalone).is_none(),
+            "An unobserved requested landing page cannot license a child source");
+        let observations=vec![landing.clone(),lesson.clone()];
+        let chosen=compound_research_source(goal,&observations).unwrap();
+        assert_eq!(chosen.url,lesson.url);
+        let candidates=bound_passages(goal,&[chosen.clone()]);
+        assert!(!candidates.is_empty());
+        let selection=serde_json::json!({"ids":[candidates[0].id]});
+        let report=bound_selection_report(goal,&[chosen],&candidates,&selection.to_string()).unwrap();
+        assert_eq!(report.findings[0].url,lesson.url);
+        assert!(require_source_coverage(goal,&report).is_ok());
+        for url in [
+            "https://web.dev/learn/accessibility-more/structure",
+            "https://web.dev/learn/accessibility/structure/deeper",
+            "https://web.dev/learn/accessibility/structure?token=x",
+            "https://web.dev.evil.test/learn/accessibility/structure",
+        ]{
+            let wrong=src(url,"Use semantic HTML, landmarks, and tables for accessible content.");
+            assert_eq!(compound_research_source(goal,&[landing.clone(),wrong]).unwrap().url,
+                landing.url);
+        }
+    }
+    #[test]
+    fn named_subtopic_recommendation_must_not_use_unrelated_guide_advice(){
+        let goal="Visit https://www.w3.org/WAI/tutorials/images/ and report one specific accessibility recommendation for informative images, citing the observed official W3C source.";
+        let unrelated="Use semantic HTML, landmarks, and tables for accessible content.";
+        assert!(!broad_source_recommendation(goal));
+        let source=src("https://www.w3.org/WAI/tutorials/images/",unrelated);
+        assert!(bound_passages(goal,&[source]).is_empty(),
+            "A request about informative images must retain its topic constraint");
+    }
+    #[test]
+    fn w3c_specific_recommendation_retains_an_actionable_source_quote(){
+        let goal="Visit https://www.w3.org/WAI/tutorials/images/ and report one specific accessibility recommendation for informative images, citing the observed official W3C source.";
+        let passage="Images must have text alternatives that describe the information or function represented by them.";
+        let source=src("https://www.w3.org/WAI/tutorials/images/",passage);
+        let catalog=bound_passages(goal,&[source.clone()]);
+        assert_eq!(catalog.len(),1);
+        assert!(bound_selection_report(goal,&[source],&catalog,r#"{"ids":["p1"]}"#).is_ok());
     }
     #[test]
     fn compound_research_requires_exact_observed_page_and_native_quote(){

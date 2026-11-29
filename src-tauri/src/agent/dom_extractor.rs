@@ -79,13 +79,19 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
   const POINT_PROBE = null;
   const EXPLICIT_LINK_SOURCE = null;
   const NAMED_RESEARCH_SOURCE = null;
+  const RESEARCH_GUIDE_SOURCE = null;
   const FOCUS_TERMS = [];
 
   const SENSITIVE_RE = /(password|passwd|passcode|otp|one[-_]?time|cvv|cvc|card[-_]?num|cc[-_]|ssn|secret|api[-_]?key|token)/i;
   const INTERACTIVE_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA", "SUMMARY", "OPTION", "DIALOG"]);
+  // Additional ARIA interactive roles from vercel-labs/agent-browser's
+  // Rust accessibility snapshot (Apache-2.0). See THIRD_PARTY_NOTICES.md.
+  // These names are hints only: the visible DOM and native policy stay authoritative.
   const INTERACTIVE_ROLES = new Set([
     "button", "link", "textbox", "searchbox", "combobox", "listbox",
-    "menuitem", "checkbox", "radio", "switch", "tab", "slider", "dialog", "alertdialog", "option"
+    "menuitem", "menuitemcheckbox", "menuitemradio", "checkbox",
+    "radio", "switch", "tab", "treeitem", "slider", "spinbutton",
+    "dialog", "alertdialog", "option"
   ]);
 
   function isVisible(el) {{
@@ -578,6 +584,50 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
       }}
     }}
   }}
+  // Port the bounded, link-first accessibility control discovery pattern
+  // from vercel-labs/agent-browser's native snapshot (Apache-2.0).
+  // Unlike agent-browser's CDP transport, Browsphere enumerates the currently
+  // mounted WebView2 DOM. This opt-in is scoped to an exact user-authored
+  // public guide: only visible, direct same-origin child lesson anchors can
+  // reserve early IDs. Regular snapshots and general browsing are unchanged.
+  if (RESEARCH_GUIDE_SOURCE && !activeDialog) {{
+    try {{
+      const guide=new URL(RESEARCH_GUIDE_SOURCE);
+      const page=new URL(location.href);
+      const exactPath=s=>s.pathname.endsWith('/')
+        ? s.pathname.slice(0,-1) : s.pathname;
+      const base=exactPath(guide);
+      if (base.length>1 && page.origin===guide.origin &&
+          exactPath(page)===base && !page.search && !page.hash) {{
+        const prefix=base+"/";
+        const reserved=new Set();
+        let reservedCount=0;
+        for(const anchor of Array.from(document.querySelectorAll('a[href]')).slice(0,2000)) {{
+          if (reservedCount>=24 || nodes.length>=Math.min(MAX_NODES,44))break;
+          if (!isVisible(anchor) || !isInteractive(anchor) ||
+              anchor.hasAttribute('download') ||
+              anchor.closest('form,[inert],[hidden],[aria-hidden="true"]'))continue;
+          try {{
+            const next=new URL(anchor.href);
+            if(next.protocol!=="https:" || next.origin!==guide.origin ||
+               next.search || next.hash || next.port ||
+               next.username || next.password ||
+               !next.pathname.startsWith(prefix))continue;
+            const child=next.pathname.slice(prefix.length).replace(/\/$/,"");
+            if(!child || child.includes("/") || child.length>64 ||
+                !/^[A-Za-z0-9-]+$/.test(child) ||
+                ["login","auth","account","checkout","payment","welcome"].includes(child.toLowerCase()))continue;
+            const safeHref=next.origin+next.pathname;
+            if(reserved.has(safeHref))continue;
+            reserved.add(safeHref);
+            const before=nodes.length;
+            walk(anchor,true);
+            if(nodes.length>before)reservedCount++;
+          }}catch(_e){{}}
+        }}
+      }}
+    }}catch(_e){{}}
+  }}
   // On YouTube search results, inspect result cards before the numerous
   // navigation/toolbar controls exhaust the bounded interactive node budget.
   // This is still a fresh DOM observation, never a guessed result URL.
@@ -907,6 +957,37 @@ pub async fn request_named_research_snapshot(
             &format!("const NAMED_RESEARCH_SOURCE = {payload};"));
     let value=crate::agent::native_eval::eval_json(app,label,script,timeout_ms).await.ok()?;
     serde_json::from_value(value).ok()
+}
+
+/// Scope native WebView2 control discovery to a user-authored HTTPS guide.
+/// No CDP port, external browser, or untrusted page-supplied URL is needed.
+/// Every returned link still passes the existing Rust action policy.
+pub async fn request_guide_lesson_snapshot(
+    app:&tauri::AppHandle,label:&str,goal:&str
+)->Result<DomSnapshot,&'static str>{
+    if !super::evidence_verifier::broad_source_recommendation(goal){
+        return Err("not_requested");
+    }
+    let source=super::policy::requested_compound_page_entry_url(goal)
+        .ok_or("no_exact_source")?;
+    if source.path()=="/" || source.query().is_some() || source.fragment().is_some(){
+        return Err("unsafe_source");
+    }
+    let payload=serde_json::to_string(source.as_str()).map_err(|_|"source_encode")?;
+    let script=build_snapshot_script(Uuid::new_v4(),120,24000)
+        .replace("const RESEARCH_GUIDE_SOURCE = null;",
+            &format!("const RESEARCH_GUIDE_SOURCE = {payload};"));
+    let value=crate::agent::native_eval::eval_json(app,label,script,3800)
+        .await.map_err(|_|"native_evaluation")?;
+    let page:DomSnapshot=serde_json::from_value(value)
+        .map_err(|_|"snapshot_decode")?;
+    let actual=url::Url::parse(&page.origin).map_err(|_|"page_url")?;
+    if actual.origin()!=source.origin() ||
+        actual.path().trim_end_matches('/')!=source.path().trim_end_matches('/')||
+        actual.query().is_some()||actual.fragment().is_some(){
+        return Err("page_mismatch");
+    }
+    Ok(page)
 }
 
 /// Only the compiled explicit-link task requests this observation. Ordinary

@@ -1651,6 +1651,7 @@ async fn run_browser_loop(
     // Never force the same deterministic navigation after it fails. The
     // specialist model must inspect the fresh state and choose recovery.
     let mut direct_navigation_attempted = false;
+    let mut guide_lesson_attempted = false;
     let mut public_research_fallback_attempted = false;
     let mut public_offtopic_search_attempted = false;
     // A planning task may leave a repeatedly selected website at most once
@@ -2263,6 +2264,41 @@ async fn run_browser_loop(
             }
             continue;
         }
+        // Adapt agent-browser's role/link-first snapshot discovery to the
+        // existing native WebView2 serializer for an exact public guide.
+        // The normal snapshot may fill all 120 controls with navigation chrome
+        // before its article links; this bounded fresh snapshot reserves
+        // IDs for observed same-guide lessons without opening a second browser.
+        if freshly_observed && !private_mode && !guide_lesson_attempted &&
+            orchestrator.specialist()==Specialist::Research &&
+            crate::agent::evidence_verifier::broad_source_recommendation(&goal) {
+            let guide_result=crate::agent::dom_extractor::request_guide_lesson_snapshot(
+                &app,&webview_label,&goal).await;
+            let preview=guide_result.as_ref().ok();
+            let origin_match=preview.is_some_and(|v|v.origin==snapshot.origin);
+            let title_match=preview.is_some_and(|v|v.title==snapshot.title);
+            let guide_readable=preview.is_some_and(crate::agent::browser_skills::readable);
+            let guide_link_count=preview.map_or(0,|v|v.interactive_nodes.iter()
+                .filter_map(|n|n.href.as_deref())
+                .filter(|href|crate::agent::policy::requested_compound_page_entry_url(&goal)
+                    .and_then(|src|url::Url::parse(href).ok().map(|u|
+                        crate::agent::evidence_verifier::guide_descendant(&src,&u)))
+                    .unwrap_or(false)).count());
+            let _=app.emit("agent:guide_snapshot_probe",serde_json::json!({
+                "run_id":run_id,"step_index":step,
+                "snapshot_returned":preview.is_some(),
+                "reason":guide_result.as_ref().err().copied().unwrap_or("ok"),
+                "origin_match":origin_match,"title_match":title_match,
+                "readable":guide_readable,"guide_child_controls":guide_link_count,
+                "total_nodes":preview.map_or(0,|v|v.interactive_nodes.len())
+            }));
+            if let Ok(guide)=guide_result {
+                if origin_match && title_match && guide_readable {
+                    snapshot=guide;
+                    orchestrator.observe(&snapshot);
+                }
+            }
+        }
         if !snapshot.interactive_nodes.is_empty() { empty_page_observations = 0; }
         if let Some(receipt_action)=intelligence.observe(&goal,&snapshot,&orchestrator.evidence){
             named_link_destination=Some(snapshot.origin.clone());
@@ -2870,8 +2906,48 @@ async fn run_browser_loop(
             "active_dialog":snapshot.text_excerpt.starts_with("Active dialog:"),
             "phase":prerequisite.as_ref().map(|(_,phase)|*phase)
         }));
+        let observed_guide_lesson=if freshly_observed&&!last_action_failed&&
+            !guide_lesson_attempted&&orchestrator.specialist()==Specialist::Research&&
+            objectives.complete(){
+            crate::agent::action_intelligence::observed_guide_lesson(&goal,&snapshot)
+        }else{None};
+        if !guide_lesson_attempted&&orchestrator.specialist()==Specialist::Research&&
+            crate::agent::evidence_verifier::broad_source_recommendation(&goal)&&
+            crate::agent::policy::requested_compound_page_entry_url(&goal).is_some_and(|u|
+                url::Url::parse(&snapshot.origin).ok().is_some_and(|v|
+                    u.origin()==v.origin()&&
+                    u.path().trim_end_matches('/')==v.path().trim_end_matches('/')))
+        {
+            let _=app.emit("agent:guide_lesson_probe",serde_json::json!({
+                "run_id":run_id,"step_index":step,
+                "observed_link_controls":snapshot.interactive_nodes.iter()
+                    .filter(|n|n.href.is_some()).count(),
+                "guide_child_links":snapshot.interactive_nodes.iter()
+                    .filter_map(|n|n.href.as_deref())
+                    .filter(|href|crate::agent::policy::requested_compound_page_entry_url(&goal)
+                        .and_then(|guide|url::Url::parse(href).ok().map(|v|
+                            crate::agent::evidence_verifier::guide_descendant(&guide,&v)))
+                        .unwrap_or(false)).count(),
+                "observed_link_paths":snapshot.interactive_nodes.iter()
+                    .filter_map(|n|n.href.as_deref())
+                    .filter_map(|href|url::Url::parse(href).ok())
+                    .filter(|v|v.host_str()==Some("web.dev"))
+                    .map(|u|u.path().to_string()).take(8).collect::<Vec<_>>(),
+                "eligible_lesson":observed_guide_lesson.is_some(),
+                "source_objective_complete":objectives.complete(),
+                "source_excerpt_chars":snapshot.text_excerpt.len()
+            }));
+        }
         let (mut thought, mut action, mut model_route) =
-            if let Some((action,route))=native_objective_action {
+            if let Some(action)=observed_guide_lesson {
+                // Before a compiled source-coverage handoff, inspect one
+                // observed lesson when the guide landing page has no answer.
+                // Only the normal native policy and independent verifier can
+                // accept a result: no URL fabrication or invented evidence.
+                guide_lesson_attempted=true;
+                ("Open an observed guide lesson for substantive source evidence".into(),
+                    action,"research:observed_guide_lesson".into())
+            } else if let Some((action,route))=native_objective_action {
                 ("Execute the next native objective contract".into(),action,route.into())
             } else if freshly_observed
                 && orchestrator.specialist()==Specialist::Research
@@ -3846,6 +3922,9 @@ async fn run_browser_loop(
             break;
         }
         let before_effect=snapshot.clone();
+        // Preserve the independent post-action effect for the final stall
+        // ledger. A valid model proposal is not a completed browser task.
+        let mut model_observation_progress:Option<bool>=None;
         let semantic_attempt=run_core.prepare(&action,&snapshot,orchestrator.current);
         let signature = action_state_signature(orchestrator.current, &action, &snapshot);
         let redundant_navigation = matches!(&action, BrowserAction::Navigate { url }
@@ -3956,6 +4035,26 @@ async fn run_browser_loop(
         };
         let mut verified_report: Option<VerificationReport> = None;
         let mut factual_review_failed=false;
+        // P1: evaluate intent before dispatch. JSON validity and a live
+        // control ID are necessary but not sufficient for a model decision.
+        // Every supported model goes through this one goal/stage/snapshot gate;
+        // it never replaces native permissions or independent verification.
+        let grounded_model_choice=["ollama:","litellm:","groq:","bedrock:"]
+            .iter().any(|backend|model_route.contains(backend));
+        if grounded_model_choice {
+            let check=crate::agent::decision_grounding::assess_proposal(
+                &goal,&semantic_focus,&snapshot,&action);
+            let _=app.emit("agent:decision_grounding",serde_json::json!({
+                "run_id":run_id,"step_index":step,
+                "phase":"pre_action","accepted":check.is_ok(),
+                "reason":check.as_ref().err().copied().unwrap_or("observed_candidate")
+            }));
+            if let Err(reason)=check {
+                decision=PolicyDecision::Deny{
+                    reason:format!("Model-independent objective grounding: {reason}")
+                };
+            }
+        }
         // Catalog processor filters are an explicit read-only research
         // capability, not a blanket exemption for research toggles.
         // Binding, the live policy and the catalog gate all still apply.
@@ -4531,8 +4630,21 @@ async fn run_browser_loop(
                 }
                 // Distinguish an arbitrary UI change from progress toward the
                 // original user goal. Failed relevance must not clear recovery.
-                let objective_progress=changed && crate::agent::action_intelligence::effect_observed(
-                    &goal,&semantic_focus,&before,&after,&action);
+                let objective_progress=if grounded_model_choice {
+                    crate::agent::decision_grounding::observed_progress(
+                        &goal,&semantic_focus,&before,&after,&action,changed)
+                }else{
+                    changed && crate::agent::action_intelligence::effect_observed(
+                        &goal,&semantic_focus,&before,&after,&action)
+                };
+                if grounded_model_choice {
+                    model_observation_progress=Some(objective_progress);
+                    let _=app.emit("agent:decision_grounding",serde_json::json!({
+                        "run_id":run_id,"step_index":step,
+                        "phase":"post_action","browser_changed":changed,
+                        "goal_progress_observed":objective_progress
+                    }));
+                }
                 prerequisites.observe_route_action(&goal,&before,&after,&action);
                 if let Some(s)=skill.as_mut(){s.receipt(&before,&after,&action);}
                 replacement.note(&goal,&before,&action,objective_progress);
@@ -4680,9 +4792,14 @@ async fn run_browser_loop(
         // Require an actual native change to the observed page/field, or a
         // separately confirmed completion/download effect. This is independent
         // from whether the browser accepted the action.
-        let objective_effect=crate::agent::action_intelligence::effect_observed(
-            &goal,&semantic_focus,&before_effect,&snapshot,&action
-        );
+        let objective_effect=if grounded_model_choice {
+            model_observation_progress.unwrap_or_else(||
+                crate::agent::action_intelligence::effect_observed(
+                    &goal,&semantic_focus,&before_effect,&snapshot,&action))
+        }else{
+            crate::agent::action_intelligence::effect_observed(
+                &goal,&semantic_focus,&before_effect,&snapshot,&action)
+        };
         let progress = if !ok { "failed or unverified" }
             else if !objective_effect || unrelated_model_navigation ||
                 outcome.contains("NO MEANINGFUL PAGE CHANGE") ||

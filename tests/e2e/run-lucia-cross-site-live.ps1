@@ -57,7 +57,7 @@ try {
     if (-not $ready) { throw "Native app did not expose an isolated WebView2 CDP target" }
     Set-Location $root
     $compatExit=0
-    if (-not $OnlyWikipedia -and -not $OnlyPythonTutorial) {
+    if ($env:LUCIA_MODEL_DECISION_TEST -ne '1' -and -not $OnlyWikipedia -and -not $OnlyPythonTutorial) {
         Write-Host "=== Real-site WebView2 compatibility ==="
         & node (Join-Path $root "tests\e2e\browser-compat.mjs")
         $compatExit=$LASTEXITCODE

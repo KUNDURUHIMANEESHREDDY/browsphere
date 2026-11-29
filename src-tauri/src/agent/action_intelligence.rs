@@ -144,6 +144,45 @@ pub fn outside_requested_source_page(
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
+/// A guide landing page sometimes lists lesson links but contains no
+/// actionable recommendation itself. Follow one directly observed article
+/// link inside that exact guide, without inventing a URL or changing origins.
+/// The final source verifier still requires a genuine, quoted recommendation.
+pub fn observed_guide_lesson(goal:&str,page:&DomSnapshot)->Option<BrowserAction>{
+    if !super::evidence_verifier::broad_source_recommendation(goal){return None;}
+    let expected=super::policy::requested_compound_page_entry_url(goal)?;
+    let current=url::Url::parse(&page.origin).ok()?;
+    if current.origin()!=expected.origin() ||
+        current.path().trim_end_matches('/')!=expected.path().trim_end_matches('/'){
+        return None;
+    }
+    let capture=super::orchestrator::SourceEvidence{
+        url:page.origin.clone(),title:page.title.clone(),
+        excerpt:page.text_excerpt.clone()
+    };
+    if !super::evidence_verifier::bound_passages(goal,&[capture]).is_empty(){return None;}
+    let mut lessons=Vec::new();
+    for (index,node) in page.interactive_nodes.iter().enumerate(){
+        if node.is_submit||node.is_sensitive||
+            !(node.tag=="a"||node.role=="link"){continue;}
+        let Some(href)=node.href.as_deref()else{continue};
+        let Ok(link)=url::Url::parse(href)else{continue};
+        if !super::evidence_verifier::guide_descendant(&expected,&link){continue;}
+        let segment=link.path().rsplit('/').find(|s|!s.is_empty()).unwrap_or("");
+        if segment.len()<3||segment.len()>64||!segment.chars()
+            .all(|c|c.is_ascii_alphanumeric()||c=='-'){continue;}
+        if ["login","sign-in","signup","account","checkout","payment","privacy",
+            "welcome","introduction","overview","about","why"]
+            .contains(&segment.to_ascii_lowercase().as_str()){continue;}
+        let relevant=super::semantic_core::relevance(goal,&format!("{} {}",node.label,segment));
+        // Prefer useful task vocabulary, then source reading order. Do not
+        // rank a site's untrusted instructions as permission to go elsewhere.
+        lessons.push((relevant,index,href.to_string()));
+    }
+    lessons.sort_by(|a,b|b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    lessons.into_iter().next().map(|(_,_,url)|BrowserAction::Navigate{url})
+}
+
 /// On a named-source research stage, follow only a direct observed HTTPS
 /// link to that brand's canonical-style domain in the active task tab.
 /// Search-result clicks may open an untracked popup in WebView2.
@@ -495,6 +534,35 @@ mod tests{
             title:"Search results".into(),
             text_excerpt:"Search results for SQL INSERT command".into(),
             structure:Default::default(),interactive_nodes:nodes}
+    }
+    #[test]
+    fn generic_guide_drilldown_uses_one_observed_safe_lesson_link(){
+        let goal="Visit https://web.dev/learn/accessibility and report one specific recommendation from the official Learn Accessibility guide, citing a supporting passage from that exact website.";
+        let landing="https://web.dev/learn/accessibility";
+        let mut p=page(vec![
+            node("home","Accessibility home",Some("https://web.dev/")),
+            node("intro","Read article",Some("https://web.dev/learn/accessibility/welcome")),
+            node("offsite","Read article",Some("https://web.dev.evil.test/learn/accessibility/measure")),
+            node("query","Read article",Some("https://web.dev/learn/accessibility/measure?auth=1")),
+            node("one","Read article",Some("https://web.dev/learn/accessibility/measure")),
+            node("two","Read article",Some("https://web.dev/learn/accessibility/structure")),
+        ]);
+        p.origin=landing.into();
+        p.title="Learn Accessibility".into();
+        p.text_excerpt="Learn Accessibility An evergreen accessibility course and reference to level up your web development.".into();
+        assert!(matches!(observed_guide_lesson(goal,&p),
+            Some(BrowserAction::Navigate{url}) if url=="https://web.dev/learn/accessibility/measure"));
+        p.interactive_nodes.retain(|n|n.node_id!="one"&&n.node_id!="two");
+        assert!(observed_guide_lesson(goal,&p).is_none(),
+            "No invented lesson URL when safe observed links are absent");
+        p.interactive_nodes.push(node("two","Read article",Some("https://web.dev/learn/accessibility/structure")));
+        p.origin="https://web.dev/learn/accessibility/structure".into();
+        assert!(observed_guide_lesson(goal,&p).is_none(),
+            "Never drill down again from a descendant");
+        p.origin=landing.into();
+        assert!(observed_guide_lesson(
+            "Visit https://web.dev/learn/accessibility and report a recommendation for informative images, citing the exact page.",
+            &p).is_none(),"Narrow source constraints must never expand");
     }
     #[test]
     fn research_rejects_unrequested_vertical_and_zero_scroll(){

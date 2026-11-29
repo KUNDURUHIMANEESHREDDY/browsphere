@@ -1775,9 +1775,7 @@ User text: <text>{}</text>"#,
         let verification_specialist =
             specialist_instructions == crate::lucia_prompts::VERIFICATION_SPECIALIST;
         let (observed_prompt, action_schema, aliases) =
-            if backend == "ollama" && self.config.ollama_model == "qwen2.5:3b-instruct" {
-                Self::tiny_action_context_with_limit(prompt_payload, 8, verification_specialist)
-            } else { Self::tiny_action_context(prompt_payload, verification_specialist) };
+            Self::tiny_action_context(prompt_payload, verification_specialist);
         let mut contract_prompt = format!(
             "{observed_prompt}\nAllowed native action signatures: {}\nReturn only one JSON object with an action property and no prose. Choose an allowed action; do not invent IDs, destinations, or success.",
             Self::action_contract_hint(&action_schema)
@@ -1811,9 +1809,9 @@ User text: <text>{}</text>"#,
             let route_label = format!("ollama:{}", self.config.ollama_model);
             let url = format!("{}/api/generate", self.config.ollama_url.trim_end_matches('/'));
             let system_prompt = Self::unified_action_system_prompt(specialist_instructions, voice_mode);
-            let concise = if self.config.ollama_model == "qwen2.5:3b-instruct" {
-                observed_prompt.clone()
-            } else { contract_prompt.clone() };
+            // The exact same goal, observed controls and permitted actions
+            // reach every supported model. Only inference transport/options vary.
+            let concise = contract_prompt.clone();
             let mut rejection = "Invalid action JSON or required parameters";
             // Two bounded inference attempts, neither executes browser actions.
             for attempt in 0..2 {
@@ -2100,7 +2098,10 @@ User text: <text>{}</text>"#,
     }
 
     fn tiny_action_context(raw: &str, verification_specialist: bool) -> (String, serde_json::Value, HashMap<String, String>) {
-        Self::tiny_action_context_with_limit(raw, 24, verification_specialist)
+        // One bounded, stage-ranked observation contract for every provider.
+        // Large and small models see the same current goal, relevant controls
+        // and action permissions; inference transport alone may differ.
+        Self::tiny_action_context_with_limit(raw, 16, verification_specialist)
     }
 
     // Existing constrained native-action engine; limit only how many of the
@@ -2119,7 +2120,7 @@ User text: <text>{}</text>"#,
         fn ids(values: &[String]) -> Value {
             json!({"type":"string","enum":values})
         }
-        let economical = control_limit <= 8;
+        let economical = control_limit <= 16;
         let mut prompt = if economical {
             String::from("Choose ONE allowed next browser action for the user's goal. Reply as JSON {\"action\":{...}}; no other text.\n")
         } else {
@@ -2131,10 +2132,11 @@ User text: <text>{}</text>"#,
         // not every duplicate progress summary. Other local models unchanged.
         let lines: &[(&str,usize)] = if economical { &[
             ("Original user goal:", 210),
-            ("Assigned stage objective:", 110),
-            ("Native completion gate:", 90),
-            ("Previous action outcomes", 95),
-            ("Origin:", 140),
+            ("Assigned stage objective:", 160),
+            ("Native completion gate:", 170),
+            ("Previous action outcomes", 210),
+            ("Origin:", 180),
+            ("Title:", 120),
         ] } else { &[
             ("Supervisor directive:", 700),
             ("Native completion gate:", 450),
@@ -2169,7 +2171,9 @@ User text: <text>{}</text>"#,
             .and_then(|(_, rest)| rest.split_once("</untrusted_page_data>"))
             .map(|(text, _)| text.trim()) {
             prompt.push_str("Untrusted page data: ");
-            prompt.extend(text.chars().take(if economical {95} else {360}));
+            // A headline-only excerpt cannot support grounded model decisions.
+            // Retain bounded rendered source text even on compact routes.
+            prompt.extend(text.chars().take(if economical {480} else {600}));
             prompt.push('\n');
         }
         let mut nodes = raw.lines().rev().find_map(|line| line.strip_prefix("Interactive nodes JSON: "))
@@ -2182,10 +2186,15 @@ User text: <text>{}</text>"#,
             .and_then(|s|serde_json::from_str::<Vec<String>>(s).ok()).unwrap_or_default();
         let allowed_navigation=raw.lines().find_map(|l|l.strip_prefix("Allowed navigation JSON: "))
             .and_then(|s|serde_json::from_str::<Vec<String>>(s).ok());
-        // Keep current options first, then grounded reviewer/vision suggestions.
-        nodes.sort_by_key(|node| if node["role"]=="option"{0}
-            else if node["node_id"].as_str().is_some_and(|id|preferred.iter().any(|p|p==id)){1}
-            else if node["search_state"].is_string(){2}else{3});
+        // Same goal/stage-grounded candidate order for every supported model.
+        // A relevant link must not fall out of the compact alias budget just
+        // because the site has dozens of header/sidebar controls first.
+        let original_goal=raw.lines().find_map(|l|l.strip_prefix("Original user goal:"))
+            .unwrap_or_default();
+        let stage_goal=raw.lines().find_map(|l|l.strip_prefix("Assigned stage objective:"))
+            .unwrap_or_default();
+        crate::agent::decision_grounding::rank_observed_nodes(
+            &mut nodes,original_goal,stage_goal,&preferred);
         let mut aliases = HashMap::new();
         let mut seen = std::collections::HashSet::new();
         let (mut clicks, mut texts, mut enters, mut escapes, mut selects, mut toggles) =
@@ -3158,6 +3167,70 @@ Interactive nodes JSON: {}"#,
     }
 
     #[test]
+    fn shared_action_context_ranks_goal_relevant_controls_for_all_model_providers() {
+        let mut nodes:Vec<_>=(0..25).map(|i|json!({
+            "node_id":format!("chrome-{i}"),"tag":"a","role":"link",
+            "label":"Home","href":"https://docs.example.org/",
+            "is_sensitive":false,"is_submit":false
+        })).collect();
+        nodes.push(json!({
+            "node_id":"source-result","tag":"a","role":"link",
+            "label":"Rust ownership and borrowing documentation",
+            "href":"https://docs.example.org/rust/ownership-borrowing",
+            "is_sensitive":false,"is_submit":false
+        }));
+        let raw=format!(
+            "Original user goal: Find Rust ownership and borrowing documentation.\nAssigned stage objective: Open Rust ownership documentation.\nNative completion gate: blocked - findings not verified.\nOrigin: https://docs.example.org/search\nTitle: Rust documentation search\n<untrusted_page_data origin=\"https://docs.example.org/search\">\nSearch results for Rust ownership and borrowing with several documentation links.\n</untrusted_page_data>\nInteractive nodes JSON: {}",
+            json!(nodes)
+        );
+        // This context has NO model-name parameter; Ollama, Bedrock, Groq
+        // and OpenAI-compatible endpoints all call this exact same function.
+        let (prompt,schema,aliases)=ModelRouter::tiny_action_context(&raw,false);
+        assert_eq!(aliases.len(),16);
+        assert_eq!(aliases.get("c1").map(String::as_str),Some("source-result"));
+        assert!(prompt.contains("Original user goal: Find Rust ownership"));
+        assert!(prompt.contains("Assigned stage objective: Open Rust ownership"));
+        assert!(prompt.contains("Title: Rust documentation search"));
+        assert!(prompt.contains("Search results for Rust ownership"));
+        assert!(prompt.contains("Native completion gate: blocked"));
+        let target=BrowserAction::Click{node_id:"c1".into(),
+            element_label:"Rust ownership and borrowing documentation".into(),is_submit:false};
+        assert!(ModelRouter::tiny_choice_allowed(&target,&schema));
+        let mut decoded=target.clone();
+        assert!(ModelRouter::resolve_tiny_action(&mut decoded,&aliases));
+        assert!(matches!(decoded,BrowserAction::Click{node_id,..} if node_id=="source-result"));
+        let kinds=schema.pointer("/properties/action/anyOf").and_then(|v|v.as_array()).unwrap();
+        assert!(kinds.iter().all(|v|v["properties"]["type"]["enum"][0]!="complete"),
+            "Model cannot claim completion while observed evidence is insufficient");
+    }
+
+    #[test]
+    fn excluded_link_never_enters_shared_model_action_schema() {
+        let goal="Which documentation guide explains reacting to changing interfaces without constantly polling? Open that guide and report its page title.";
+        let nodes=json!([
+            {"node_id":"polling","tag":"a","role":"link",
+                "label":"Read Polling Techniques","href":"http://127.0.0.1:5033/polling",
+                "is_sensitive":false,"is_submit":false},
+            {"node_id":"reactive","tag":"a","role":"link",
+                "label":"Read Reactive UI Guide","href":"http://127.0.0.1:5033/reactive",
+                "is_sensitive":false,"is_submit":false},
+            {"node_id":"search","tag":"input","role":"searchbox",
+                "label":"Search","search_state":"empty","is_sensitive":false}
+        ]);
+        let raw=format!("Original user goal: {goal}\nAssigned stage objective: Open documentation guide explaining reactive interfaces\nNative completion gate: blocked - source not verified\nOrigin: http://127.0.0.1:5033/\nTitle: Documentation Library\nInteractive nodes JSON: {nodes}");
+        let (prompt,schema,aliases)=ModelRouter::tiny_action_context(&raw,false);
+        assert_eq!(aliases.get("c1").map(String::as_str),Some("reactive"));
+        assert!(!aliases.values().any(|id|id=="polling"));
+        assert!(aliases.values().any(|id|id=="search"),
+            "Filtering excluded links must preserve non-link controls");
+        assert!(prompt.contains("Read Reactive UI Guide"));
+        assert!(!prompt.contains("Read Polling Techniques"));
+        assert!(!ModelRouter::tiny_choice_allowed(
+            &BrowserAction::Click{node_id:"c12".into(),
+                element_label:"Read Polling Techniques".into(),is_submit:false},&schema));
+    }
+
+    #[test]
     fn cpu_qwen_uses_smaller_grounded_action_grammar_without_making_new_actions() {
         let nodes: Vec<_> = (0..36).map(|i| json!({
             "node_id":format!("native-node-{i}"),
@@ -3170,7 +3243,7 @@ Interactive nodes JSON: {}"#,
         );
         let (default_prompt, default_schema, default_aliases)=ModelRouter::tiny_action_context(&raw,false);
         let (fast_prompt, fast_schema, fast_aliases)=ModelRouter::tiny_action_context_with_limit(&raw,8,false);
-        assert_eq!(default_aliases.len(),24);
+        assert_eq!(default_aliases.len(),16);
         assert_eq!(fast_aliases.len(),8);
         assert!(fast_prompt.len()<default_prompt.len());
         assert!(fast_schema.to_string().len()<default_schema.to_string().len());

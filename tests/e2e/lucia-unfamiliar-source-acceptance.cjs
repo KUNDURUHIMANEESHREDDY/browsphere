@@ -1,5 +1,7 @@
 'use strict';
 const fs=require('node:fs'),crypto=require('node:crypto');
+const {asksSpecificRecommendation,substantiveRecommendationPassage}=
+  require('./specific-recommendation-evidence.cjs');
 // Unfamiliar-site acceptance: the REAL home chatbox dispatches the REAL native
 // task. Neither the browser action nor the independent verifier is mocked.
 // Requires an isolated Browsphere instance with remote debugging enabled.
@@ -68,7 +70,7 @@ async function main(){
        const entry={goal:args[0],tab:args[3],runId:null};window.__orchestratorProbe.launches.push(entry);
        return Promise.resolve(original.apply(this,args)).then(runId=>{entry.runId=runId;return runId},error=>{entry.error=String(error);throw error});
      };
-     for(const kind of ['agent:trace','agent:run_error','agent:run_status','agent:verification_report','agent:goal_progress','agent:objective_replan','agent:verification_recovery','agent:fact_dependencies','agent:document_artifact','agent:supervisor','agent:stage','agent:orchestration','agent:model_performance','agent:research_gate','agent:model_role','agent:research_evidence_proof'])
+     for(const kind of ['agent:trace','agent:run_error','agent:run_status','agent:verification_report','agent:goal_progress','agent:objective_replan','agent:verification_recovery','agent:fact_dependencies','agent:document_artifact','agent:supervisor','agent:stage','agent:orchestration','agent:model_performance','agent:research_gate','agent:model_role','agent:research_evidence_proof','agent:guide_lesson_probe','agent:guide_snapshot_probe'])
        await window.__TAURI__.event.listen(kind,event=>
          window.__orchestratorProbe.events.push({kind,payload:event.payload}));
      const config=await window.__TAURI__.core.invoke('get_router_config');
@@ -154,12 +156,72 @@ async function main(){
        throw Error('No native task ID after 40 seconds');
      }
    }
+   // Local-only, opt-in diagnostics. Only the exact requested public
+   // web.dev accessibility guide is inspectable; never inspect private tabs.
+   if(process.env.LUCIA_TEST_SOURCE_DIAGNOSTIC==='1'&&
+       expectedSource==='https://web.dev/learn/accessibility'){
+     try{
+       const pages=await(await fetch('http://127.0.0.1:'+port+'/json',
+         {signal:AbortSignal.timeout(2500)})).json();
+       const targets=pages.filter(p=>p.type==='page');
+       const src=targets.find(p=>{
+         try{const u=new URL(p.url);
+           const path=u.pathname.endsWith('/')?u.pathname.slice(0,-1):u.pathname;
+           return u.origin==='https://web.dev'&&path==='/learn/accessibility';}
+         catch{return false}
+       });
+       console.log('PUBLIC_GUIDE_CDP_TARGETS',JSON.stringify({
+         total:targets.length,exactPublicSourceFound:!!src
+       }));
+       if(src?.webSocketDebuggerUrl){
+         const peer=new WebSocket(src.webSocketDebuggerUrl);
+         try{
+           await Promise.race([
+             new Promise((resolve,reject)=>{peer.onopen=resolve;peer.onerror=reject}),
+             sleep(2200).then(()=>{throw Error('source CDP connect timeout')})
+           ]);
+           // Allow ordinary client-side hydration to settle before recording
+           // only public in-guide link labels and page-size metadata.
+           await sleep(2500);
+           const sample=await Promise.race([
+             new Promise((resolve,reject)=>{
+               peer.onmessage=e=>{const msg=JSON.parse(e.data);
+                 if(msg.id!==1)return;
+                 if(msg.error)reject(Error(String(msg.error.message)));
+                 else resolve(msg.result?.result?.value);
+               };
+               peer.send(JSON.stringify({id:1,method:'Runtime.evaluate',params:{
+                 expression:'(()=>{const main=document.querySelector("main,[role=main],article");const body=document.body;const text=(main?.innerText||"");const all=(body?.innerText||"");return {mainChars:text.length,bodyChars:all.length,mainSemanticHtml:/semantic html/i.test(text),bodySemanticHtml:/semantic html/i.test(all),mainAdvice:/\\b(?:use|must|should|provide|avoid|include)\\b/i.test(text),mainPreview:text.slice(0,300),visibleControls:[...document.querySelectorAll("button,summary,[role=button],a[href]")].filter(a=>a.getBoundingClientRect().width>=2&&a.getBoundingClientRect().height>=2&&!a.closest("[hidden],[inert],[aria-hidden=true]")&&getComputedStyle(a).visibility!=="hidden"&&getComputedStyle(a).display!=="none").slice(0,90).map(a=>({tag:a.tagName.toLowerCase(),label:(a.innerText||a.getAttribute("aria-label")||a.getAttribute("title")||"").replace(/\\s+/g," ").trim().slice(0,80),path:a.tagName==="A"?new URL(a.href).pathname:"",role:a.getAttribute("role")||""})),lessonLinks:[...document.querySelectorAll("a[href]")].filter(a=>a.href.startsWith("https://web.dev/learn/accessibility/")).slice(0,18).map(a=>({path:new URL(a.href).pathname,label:(a.innerText||a.getAttribute("aria-label")||"").slice(0,65),display:getComputedStyle(a).display,visibility:getComputedStyle(a).visibility,opacity:getComputedStyle(a).opacity,width:Math.round(a.getBoundingClientRect().width),height:Math.round(a.getBoundingClientRect().height),hiddenAncestor:!!a.closest("[hidden],[inert],[aria-hidden=true]"),navAncestor:!!a.closest("nav,header,footer")}))};})()',
+                 returnByValue:true
+               }}));
+             }),
+             sleep(2200).then(()=>{throw Error('source CDP response timeout')})
+           ]);
+           console.log('PUBLIC_GUIDE_DOM_DIAGNOSTIC',JSON.stringify(sample));
+         }finally{peer.close()}
+       }
+     }catch(error){
+       console.log('PUBLIC_GUIDE_CDP_UNAVAILABLE',String(error?.message||error).slice(0,160));
+     }
+   }
    // Give the independent report channel a bounded chance to arrive after status.
    await sleep(800);
    const final=await evaluate('window.__orchestratorProbe');
    const evs=final.events.filter(e=>e.payload?.run_id===runId);
    const report=evs.filter(e=>e.kind==='agent:verification_report'&&e.payload.report?.status==='evidence_checked').at(-1)?.payload?.report;
    const errors=evs.filter(e=>e.kind==='agent:run_error').map(e=>e.payload.message);
+   const guideProbes=evs.filter(e=>e.kind==='agent:guide_lesson_probe')
+     .slice(-4).map(e=>({links:e.payload.observed_link_controls,
+       guide_children:e.payload.guide_child_links,
+       paths:e.payload.observed_link_paths,
+       eligible:e.payload.eligible_lesson,
+       acquired:e.payload.source_objective_complete,
+       excerpt_chars:e.payload.source_excerpt_chars}));
+   if(guideProbes.length)console.log('GUIDE_LESSON_PROBE',JSON.stringify(guideProbes));
+   const guideSnapshotChecks=evs.filter(e=>e.kind==='agent:guide_snapshot_probe')
+     .slice(-4).map(e=>e.payload);
+   if(guideSnapshotChecks.length)console.log('GUIDE_SNAPSHOT_PROBE',
+     JSON.stringify(guideSnapshotChecks));
    const attemptTimedOut=!finalStatus;
    if(attemptTimedOut)errors.push('No terminal status within bounded genuine-model attempt deadline');
    const replanCount=evs.filter(e=>e.kind==='agent:objective_replan').length;
@@ -184,6 +246,11 @@ async function main(){
    const hosts=[...new Set((report?.findings||[]).map(f=>{try{return new URL(f.url).hostname.toLowerCase().replace(/^www[.]/,'')}catch{return null}}).filter(Boolean))];
    const missingHosts=expected.filter(h=>!hosts.some(observed=>observed===h||observed.endsWith('.'+h)));
    const findings=report?.findings||[];
+   // Exact URL + literal text matching is insufficient when the request
+   // specifically requires a recommendation. Prevent title/nav boilerplate
+   // from passing even if an older native verifier accidentally accepts it.
+   const recommendationEvidence=!asksSpecificRecommendation(goal)||
+     (findings.length>0&&findings.every(f=>substantiveRecommendationPassage(f.quote)));
    // Routing a task to a configured local model is not evidence that the model
    // actually reasoned or acted. Require a confirmed, non-completion browser
    // action from the explicitly selected REAL Ollama model.
@@ -258,9 +325,10 @@ async function main(){
      &&!paidUpgradeQuote&&!paidSummary&&!missingFreeProof.length&&!missingCapacityProof.length&&!incompleteSummary
      &&(!requiresReport||artifactReadbackVerified)
      &&findings.length>0&&findings.every(f=>f.url&&f.quote&&f.claim)
+     &&recommendationEvidence
      &&(expectedSource?genuineResearchSelections.length>0:genuineModelUsed)
      &&(problemIndex<0||recoveryVerified)&&(!requireRecovery||recoveryVerified);
-   console.log('ORCHESTRATOR_RESULT',JSON.stringify({passed,status:finalStatus||'timed_out',attemptTimedOut,attemptBudgetMs,runId,actions:evs.filter(e=>e.kind==='agent:trace').length,errors,replans:replanCount,supervisorReviews,stalledObservations,specialistStages,failedActions,modelPerformance,verifierModels,recoveryStages,requireRecovery,recoveryVerified,genuineModelUsed,genuineModelActions:genuineModelActions.length,genuineResearchSelections:genuineResearchSelections.length,progress,lastFactDependencies,factDependencyHistory:factDependencyHistory.slice(-8),findings:findings.length,hosts,missingHosts,expectedSource,sourcePathVerified,paidUpgradeQuote,paidSummary,missingFreeProof,missingCapacityProof,incompleteSummary,requiresReport,artifactReadbackVerified,summary:report?.summary?.slice(0,500)}));
+   console.log('ORCHESTRATOR_RESULT',JSON.stringify({passed,status:finalStatus||'timed_out',attemptTimedOut,attemptBudgetMs,runId,actions:evs.filter(e=>e.kind==='agent:trace').length,errors,replans:replanCount,supervisorReviews,stalledObservations,specialistStages,failedActions,modelPerformance,verifierModels,recoveryStages,requireRecovery,recoveryVerified,genuineModelUsed,genuineModelActions:genuineModelActions.length,genuineResearchSelections:genuineResearchSelections.length,progress,lastFactDependencies,factDependencyHistory:factDependencyHistory.slice(-8),findings:findings.length,hosts,missingHosts,expectedSource,sourcePathVerified,recommendationEvidence,paidUpgradeQuote,paidSummary,missingFreeProof,missingCapacityProof,incompleteSummary,requiresReport,artifactReadbackVerified,summary:report?.summary?.slice(0,500)}));
    if(!passed)throw Error('Native task failed one or more end-to-end criteria');
  }finally{
    try{await evaluate("window.__TAURI__.core.invoke('cancel_agent_run')")}catch{}

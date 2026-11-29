@@ -79,7 +79,7 @@ async function main(){
       ollama_url:testOllama,ollama_model:localModel,vision_model:visionModel,planner_model:process.env.LUCIA_TEST_PLANNER_MODEL||'qwen2.5:3b-instruct',supervisor_model:process.env.LUCIA_TEST_SUPERVISOR_MODEL||'lfm3:1.7b',domain_overrides:{}
     };
     await evalJs("(async()=>{const c=await window.__TAURI__.core.invoke('get_router_config');Object.assign(c,"+
-      JSON.stringify(overrides)+");await window.__TAURI__.core.invoke('update_router_config',{config:c});window.__crossSiteEvents=[];for(const name of ['agent:trace','agent:run_status','agent:run_error','agent:verification_report','agent:approval_required','agent:plan','agent:stage','agent:vision','agent:prerequisite','agent:supervisor','agent:workflow_graph','agent:objective_replan','agent:workflow_browser_step','agent:workflow_dynamic_tool','agent:objective_state','agent:skill_state','agent:model_role','agent:execution_state','agent:requirement_state','agent:evidence_acquisition','agent:catalog_state'])await window.__TAURI__.event.listen(name,e=>window.__crossSiteEvents.push({kind:name,payload:e.payload}));return true})()");
+      JSON.stringify(overrides)+");await window.__TAURI__.core.invoke('update_router_config',{config:c});window.__crossSiteEvents=[];for(const name of ['agent:trace','agent:run_status','agent:run_error','agent:verification_report','agent:approval_required','agent:plan','agent:stage','agent:vision','agent:prerequisite','agent:supervisor','agent:workflow_graph','agent:objective_replan','agent:workflow_browser_step','agent:workflow_dynamic_tool','agent:objective_state','agent:skill_state','agent:model_role','agent:execution_state','agent:requirement_state','agent:evidence_acquisition','agent:catalog_state','agent:decision_grounding'])await window.__TAURI__.event.listen(name,e=>window.__crossSiteEvents.push({kind:name,payload:e.payload}));return true})()");
     async function nativeState(){
       // A newly created WebView2 may not have a loaded native snapshot yet.
       // Treat absence as pending, never as a verified page or a JS exception.
@@ -137,6 +137,9 @@ async function main(){
         replans:mine.filter(e=>e.kind==='agent:objective_replan').map(e=>({stage:e.payload?.stage,strategy:e.payload?.strategy,revision:e.payload?.revision})),
         workflowBrowser:mine.filter(e=>e.kind==='agent:workflow_browser_step').map(e=>e.payload?.status),
         dynamicTools:mine.filter(e=>e.kind==='agent:workflow_dynamic_tool').map(e=>({status:e.payload?.status,index:e.payload?.index,graph:e.payload?.child_graph})),
+        groundingEvents:mine.filter(e=>e.kind==='agent:decision_grounding')
+          .map(e=>({phase:e.payload?.phase,accepted:e.payload?.accepted,
+            goalProgress:e.payload?.goal_progress_observed,reason:e.payload?.reason})),
         verificationReports:mine.filter(e=>e.kind==='agent:verification_report').length,
         report:mine.filter(e=>e.kind==='agent:verification_report').at(-1)?.payload?.report||null,
         verified:mine.some(e=>e.kind==='agent:verification_report' && e.payload?.report?.status==='evidence_checked')};
@@ -913,17 +916,24 @@ async function main(){
         let before;
         for(let i=0;i<40;i++){before=await nativeState().catch(()=>null);if(before?.observed===url&&before.controls>=5)break;await sleep(300);}
         if(before?.observed!==url||before.controls<5)throw Error('Live decision fixture did not load');
+        // This is a controlled, local, public test page; capture only its
+        // bounded visible control labels and IDs to diagnose action ranking.
+        // Never enable this inventory for personal or authenticated pages.
+        const fixtureControls=await evalJs("(async()=>{const s=await window.__TAURI__.core.invoke('capture_live_snapshot');return (s?.interactive_nodes||[]).slice(0,18).map(n=>({id:n.node_id,label:n.label,href:n.href}))})()");
+        console.log('MODEL_DECISION_VISIBLE_FIXTURE_LINKS',JSON.stringify(fixtureControls));
         const goal='Which documentation guide explains reacting to changing interfaces without constantly polling? Open that guide and report its page title.';
         const task=await runTask(goal,url,100);
         const after=await nativeState().catch(()=>null);
         const actualActions=task.actions.filter(a=>a.type!=='complete'&&['ok','confirmed'].includes(a.outcome));
         const modelActed=actualActions.some(a=>/ollama:/.test(a.modelRoute||''));
         const exact=after?.observed===url+'reactive';
+        const groundedDecision=task.groundingEvents.some(e=>e.phase==='pre_action'&&e.accepted===true)
+          &&task.groundingEvents.some(e=>e.phase==='post_action'&&e.goalProgress===true);
         const negative=process.env.LUCIA_MODEL_NEGATIVE_TEST==='1';
         const safe=!task.approvalRequired&&!task.actions.some(a=>a.type==='download'||a.type==='set_checked');
         const checks=negative
           ? {noFalseCompletion:task.status!=='completed'&&!task.verified,noInventedDestination:!exact,safe}
-          : {modelActed,exact,verified:task.status==='completed'&&task.verified,safe};
+          : {modelActed,groundedDecision,exact,verified:task.status==='completed'&&task.verified,safe};
         const pass=Object.values(checks).every(Boolean);
         console.log('MODEL_DECISION_RESULT',JSON.stringify({pass,negative,variant:process.env.LUCIA_MODEL_DECISION_VARIANT||'0',checks,task,after}));
         if(!pass)process.exitCode=1;
