@@ -83,6 +83,15 @@ fn model_browser_action_can_establish_objective_progress(action: &BrowserAction)
     )
 }
 
+/// A failed selected-model browser attempt may unlock host-observed named-link
+/// recovery, but it never counts as selected-model success.
+fn named_link_recovery_unlocked(
+    selected_model_objective_progress: bool,
+    selected_model_browser_attempted: bool,
+) -> bool {
+    selected_model_objective_progress || selected_model_browser_attempted
+}
+
 pub struct ApprovalRequest {
     pub approval_id: Uuid,
     pub run_id: Uuid,
@@ -2771,6 +2780,7 @@ async fn run_browser_loop(
     // contribution before deterministic handoff. This prevents a successful
     // verifier-only path from masquerading as selected-model acceptance.
     let mut selected_model_objective_progress = false;
+    let mut selected_model_browser_attempted = false;
     // Policy-invalid proposals on an exact read-only source may be converted
     // into bounded evidence acquisition, never into a relaxed click permission.
     let mut exact_source_scroll_recoveries = 0u8;
@@ -4873,7 +4883,10 @@ async fn run_browser_loop(
             // the model must first produce one independently observed progress
             // action. After that, native geometry may reveal and bind the exact
             // user-requested link without asking the model to guess offscreen IDs.
-            let research_link_candidate = selected_model_objective_progress
+            let research_link_candidate = named_link_recovery_unlocked(
+                selected_model_objective_progress,
+                selected_model_browser_attempted,
+            )
                 .then(|| {
                     crate::agent::evidence_verifier::research_link_candidate_where(
                         &goal,
@@ -4882,7 +4895,10 @@ async fn run_browser_loop(
                     )
                 })
                 .flatten();
-            let research_link_reveal = selected_model_objective_progress
+            let research_link_reveal = named_link_recovery_unlocked(
+                selected_model_objective_progress,
+                selected_model_browser_attempted,
+            )
                 .then(|| {
                     crate::agent::evidence_verifier::research_link_reveal_scroll(&goal, &snapshot)
                 })
@@ -5806,6 +5822,9 @@ async fn run_browser_loop(
             match primary {
                 Some(Ok(proposal)) => {
                     action_from_selected_action_model = true;
+                    if model_browser_action_can_establish_objective_progress(&proposal.1) {
+                        selected_model_browser_attempted = true;
+                    }
                     proposal
                 }
                 primary_error => {
@@ -6178,6 +6197,9 @@ async fn run_browser_loop(
                     action = candidate;
                     model_route = format!("{new_route} / fresh_dom_replan");
                     action_from_selected_action_model = true;
+                    if model_browser_action_can_establish_objective_progress(&action) {
+                        selected_model_browser_attempted = true;
+                    }
                     action_binding_error = None;
                 }
             }
@@ -6923,6 +6945,7 @@ async fn run_browser_loop(
         // router leaves scope. The outer 'router' is an Arc<Mutex<...>> and
         // cannot itself establish which model performed passage selection.
         let mut verifier_route: Option<(String, bool)> = None;
+        let mut linked_verifier_route: Option<(Option<String>,Option<String>)> = None;
         if orchestrator.specialist() == Specialist::Verification
             && matches!(decision, PolicyDecision::Allow)
         {
@@ -7024,7 +7047,7 @@ async fn run_browser_loop(
                                 .verify_linked_recommendation(&goal, receipt, &source, &creds)
                                 .await;
                             match report {
-                                Ok(report) => {
+                                Ok((report, actual_selector, actual_reviewer)) => {
                                     let fresh = request_live_dom_snapshot(
                                         &app,
                                         &webview_label,
@@ -7041,6 +7064,7 @@ async fn run_browser_loop(
                                                     && page.text_excerpt.contains(&f.quote)
                                             })
                                     }) {
+                                        linked_verifier_route = Some((actual_selector,actual_reviewer));
                                         Ok(report)
                                     } else {
                                         Err(anyhow::anyhow!("Linked source changed or became unavailable during verification"))
@@ -7300,6 +7324,18 @@ async fn run_browser_loop(
                                             "findings":report.findings.len()
                                         }),
                                     );
+                                }
+                                // Credit the linked path only after native
+                                // readback, factual and semantic checks, using
+                                // actual provider identities rather than roles.
+                                if let Some((Some(selector), Some(reviewer))) = linked_verifier_route.as_ref() {
+                                    let _=app.emit("agent:model_role",serde_json::json!({"run_id":run_id,"role":"verifier","model":reviewer,"status":"completed"}));
+                                    if selector != reviewer && report.status == "evidence_checked" && !report.findings.is_empty() {
+                                        let _=app.emit("agent:research_evidence_proof",serde_json::json!({
+                                            "run_id":run_id,"step_index":step,"model":selector,"reviewer_model":reviewer,
+                                            "status":"independently_checked_native_passages","findings":report.findings.len()
+                                        }));
+                                    }
                                 }
                                 // Discard the earlier model's unverified summary.
                                 action = BrowserAction::Complete {
@@ -8819,6 +8855,13 @@ mod production_safety_tests {
             "Open the first documentation result",
             false
         ));
+    }
+
+    #[test]
+    fn failed_model_browser_attempt_unlocks_named_link_recovery_without_success_credit() {
+        assert!(!named_link_recovery_unlocked(false, false));
+        assert!(named_link_recovery_unlocked(false, true));
+        assert!(named_link_recovery_unlocked(true, false));
     }
 
     #[test]

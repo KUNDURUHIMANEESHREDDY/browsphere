@@ -1303,13 +1303,27 @@ User text: <text>{}</text>"#,
         user_text: &str,
         creds: &CredentialStore,
     ) -> anyhow::Result<String> {
+        Ok(self.model_structured_response_traced(system_prompt,user_text,creds).await?.0)
+    }
+
+    // Attribute a local selection only to a matching successful provider
+    // response. A configured cloud memory fallback cannot claim local credit.
+    fn structured_response_model(body: &serde_json::Value, requested: &str) -> Option<String> {
+        body["model"].as_str().filter(|actual| *actual == requested
+            && body.pointer("/message/content").and_then(|v|v.as_str()).is_some_and(|text|!text.trim().is_empty()))
+            .map(str::to_owned)
+    }
+
+    async fn model_structured_response_traced(
+        &self, system_prompt: &str, user_text: &str, creds: &CredentialStore,
+    ) -> anyhow::Result<(String, Option<String>)> {
         // Memory can deteriorate AFTER a task starts. Resolve only an already
         // configured fallback; never send to a newly invented cloud endpoint.
         if self.lucia_uses_local()
             && super::inference_scheduler::available_mib().is_some_and(|m| m < 2048)
         {
             if let Some(cloud) = self.configured_memory_fallback(creds) {
-                return Box::pin(cloud.model_structured_response(system_prompt, user_text, creds))
+                return Box::pin(cloud.model_structured_response_traced(system_prompt, user_text, creds))
                     .await;
             }
         }
@@ -1365,16 +1379,14 @@ User text: <text>{}</text>"#,
                 response = client.post(&endpoint).json(&request).send().await?;
             }
             let body: serde_json::Value = response.error_for_status()?.json().await?;
-            Ok(body
-                .pointer("/message/content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string())
+            let actual_model = Self::structured_response_model(&body,&model);
+            let content = body.pointer("/message/content").and_then(|v|v.as_str()).unwrap_or("").to_string();
+            Ok((content,actual_model))
         } else {
             // Keep planner, intent classification, verifier and action-model
             // requests on the same explicitly enabled Bedrock backend.
             if self.aws.bedrock_enabled {
-                return aws::converse_with_system(&self.aws, system_prompt, user_text).await;
+                return Ok((aws::converse_with_system(&self.aws, system_prompt, user_text).await?,None));
             }
             self.ensure_cloud_model_selected()?;
             let endpoint = Url::parse(&self.config.litellm_url)?;
@@ -1402,11 +1414,7 @@ User text: <text>{}</text>"#,
             let response =
                 require_cloud_success(self.send_guarded_cloud_inference(req).await?).await?;
             let body: serde_json::Value = response.json().await?;
-            Ok(body
-                .pointer("/choices/0/message/content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string())
+            Ok((body.pointer("/choices/0/message/content").and_then(|v|v.as_str()).unwrap_or("").to_string(),None))
         }
     }
 
@@ -1969,7 +1977,7 @@ User text: <text>{}</text>"#,
         receipt: &crate::agent::evidence_verifier::ResearchLinkReceipt,
         source: &crate::agent::orchestrator::SourceEvidence,
         creds: &CredentialStore,
-    ) -> anyhow::Result<crate::agent::evidence_verifier::VerificationReport> {
+    ) -> anyhow::Result<(crate::agent::evidence_verifier::VerificationReport, Option<String>, Option<String>)> {
         use crate::agent::evidence_verifier as ev;
         let sources = std::slice::from_ref(source);
         anyhow::ensure!(
@@ -1983,17 +1991,17 @@ User text: <text>{}</text>"#,
         );
         let payload = ev::linked_passage_payload(goal, sources, &candidates).to_string();
         let selector = self.structured_route_for_origin(&source.url);
-        let raw = tokio::time::timeout(
+        let (raw, selector_model) = tokio::time::timeout(
             Duration::from_secs(55),
-            selector.model_structured_response(
+            selector.model_structured_response_traced(
                 crate::lucia_prompts::PASSAGE_SELECTOR_SYSTEM,
                 &payload,
                 creds,
             ),
         )
         .await??;
-        let report = match ev::linked_selection_report(goal, receipt, source, &candidates, &raw) {
-            Ok(report) => report,
+        let (report, selector_model) = match ev::linked_selection_report(goal, receipt, source, &candidates, &raw) {
+            Ok(report) => (report,selector_model),
             Err(reason) => {
                 // One bounded correction even when only the selected model is
                 // installed. Do not discard good candidates merely because
@@ -2009,26 +2017,26 @@ User text: <text>{}</text>"#,
                 let mut retry = ev::linked_passage_payload(goal, sources, &remaining);
                 retry["previous_selection_rejected"] = json!(reason.chars().take(220).collect::<String>());
                 retry["retry_instruction"] = json!("Return only one directly supporting observed passage ID, or an empty ids array when no passage answers the question. Never invent evidence.");
-                let raw = tokio::time::timeout(Duration::from_secs(55),
-                    alternate.model_structured_response(
+                let (raw, actual) = tokio::time::timeout(Duration::from_secs(55),
+                    alternate.model_structured_response_traced(
                         crate::lucia_prompts::PASSAGE_SELECTOR_SYSTEM,
                         &retry.to_string(), creds)).await??;
-                ev::linked_selection_report(goal, receipt, source, &remaining, &raw)
-                    .map_err(anyhow::Error::msg)?
+                (ev::linked_selection_report(goal, receipt, source, &remaining, &raw)
+                    .map_err(anyhow::Error::msg)?,actual)
             }
         };
         let payload = semantic_evidence_review::linked_payload(goal, receipt, source, &report)?;
         let reviewer = self
-            .local_reasoner(&source.url)
-            .or_else(|| self.local_supervisor(&source.url))
+            .local_supervisor(&source.url)
+            .or_else(|| self.local_reasoner(&source.url))
             .unwrap_or_else(|| self.clone());
-        let raw = tokio::time::timeout(
+        let (raw, reviewer_model) = tokio::time::timeout(
             Duration::from_secs(45),
-            reviewer.model_structured_response(semantic_evidence_review::LINKED_SYSTEM, &payload, creds),
+            reviewer.model_structured_response_traced(semantic_evidence_review::LINKED_SYSTEM, &payload, creds),
         )
         .await??;
         match semantic_evidence_review::validate(&raw, report.findings.len()) {
-            Ok(()) => Ok(report),
+            Ok(()) => Ok((report,selector_model,reviewer_model)),
             Err(error) => {
                 // Only retry a distinct immutable source passage, never ask
                 // the reviewer to reverse a verdict on the same evidence.
@@ -2039,13 +2047,13 @@ User text: <text>{}</text>"#,
                 let mut retry = ev::linked_passage_payload(goal, sources, &remaining);
                 retry["retry_instruction"] = json!("The prior source passage did not pass independent review. Select a different directly answering passage from this unchanged source, or return no IDs. All factual constraints still apply.");
                 let repaired = tokio::time::timeout(Duration::from_secs(45), async {
-                    let raw = selector.model_structured_response(crate::lucia_prompts::PASSAGE_SELECTOR_SYSTEM,&retry.to_string(),creds).await?;
+                    let (raw,actual_selector) = selector.model_structured_response_traced(crate::lucia_prompts::PASSAGE_SELECTOR_SYSTEM,&retry.to_string(),creds).await?;
                     let distinct = ev::linked_selection_report(goal, receipt, source, &remaining, &raw)
                         .map_err(anyhow::Error::msg)?;
                     let payload = semantic_evidence_review::linked_payload(goal,receipt,source,&distinct)?;
-                    let judgment = reviewer.model_structured_response(semantic_evidence_review::LINKED_SYSTEM,&payload,creds).await?;
+                    let (judgment,actual_reviewer) = reviewer.model_structured_response_traced(semantic_evidence_review::LINKED_SYSTEM,&payload,creds).await?;
                     semantic_evidence_review::validate(&judgment,distinct.findings.len())?;
-                    Ok::<_,anyhow::Error>(distinct)
+                    Ok::<_,anyhow::Error>((distinct,actual_selector,actual_reviewer))
                 }).await;
                 match repaired {
                     Ok(Ok(distinct)) => Ok(distinct),
@@ -4981,6 +4989,15 @@ Interactive nodes JSON: {}"#,
         assert_eq!(schema["properties"]["relevant_ids"]["minItems"],0);
         assert!(semantic_evidence_review::validate(r#"{"verdict":"insufficient","relevant_ids":[],"missing":["answer"]}"#,1).is_err());
         assert!(semantic_evidence_review::validate(r#"{"verdict":"supported","relevant_ids":["f2"],"missing":[]}"#,1).is_err());
+    }
+
+    #[test]
+    fn structured_response_provenance_requires_matching_model_and_nonempty_content() {
+        let good=json!({"model":"example:1b","message":{"content":"{}"}});
+        assert_eq!(ModelRouter::structured_response_model(&good,"example:1b").as_deref(),Some("example:1b"));
+        assert!(ModelRouter::structured_response_model(&good,"different:1b").is_none());
+        assert!(ModelRouter::structured_response_model(&json!({"message":{"content":"{}"}}),"example:1b").is_none());
+        assert!(ModelRouter::structured_response_model(&json!({"model":"example:1b","message":{"content":" "}}),"example:1b").is_none());
     }
 
     #[test]
