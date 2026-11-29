@@ -2977,6 +2977,7 @@ User text: <text>{}</text>"#,
             &[
                 ("Original user goal:", 210),
                 ("Assigned stage objective:", 110),
+                ("Native objective focus:", 160),
                 ("Native completion gate:", 90),
                 ("Previous action outcomes", 95),
                 ("Origin:", 140),
@@ -2996,6 +2997,7 @@ User text: <text>{}</text>"#,
                 ("The user requests:", 350),
                 ("Original user goal:", 450),
                 ("Assigned stage objective:", 200),
+                ("Native objective focus:", 380),
                 ("Success criteria:", 180),
                 ("Origin:", 300),
                 ("Title:", 100),
@@ -3064,7 +3066,9 @@ User text: <text>{}</text>"#,
         let original_goal = raw.lines()
             .find_map(|line| line.strip_prefix("Original user goal:")).unwrap_or_default();
         let stage_objective = raw.lines()
-            .find_map(|line| line.strip_prefix("Assigned stage objective:")).unwrap_or_default();
+            .find_map(|line| line.strip_prefix("Native objective focus:"))
+            .or_else(|| raw.lines().find_map(|line| line.strip_prefix("Assigned stage objective:")))
+            .unwrap_or_default();
         let read_only = crate::agent::deliberation::read_only(original_goal);
         let lower_goal = original_goal.to_ascii_lowercase();
         // First-result tasks depend on observed reading order, not the
@@ -3073,6 +3077,10 @@ User text: <text>{}</text>"#,
             && !(lower_goal.contains("first") && lower_goal.contains("result"));
         let named = crate::agent::evidence_verifier::research_link_request(original_goal)
             .map(|(_, label)| label);
+        let native_catalog = nodes.iter().any(|node| node["native_research_actions"].is_array());
+        // In ordinary research, exact topical links outrank a generic
+        // search box once the requested target is visible. Keep actual
+        // result ordering and form/option priorities outside this scope.
         nodes.sort_by_key(|node| {
             let label = node["label"].as_str().unwrap_or_default();
             let public = node["is_sensitive"].as_bool() == Some(false)
@@ -3097,7 +3105,18 @@ User text: <text>{}</text>"#,
                 3 * crate::agent::semantic_core::stage_relevance(original_goal, stage_objective, &text)
                     + crate::agent::semantic_core::relevance(original_goal, &text)
             } else { 0 };
-            (if read_only && !public { 1 } else { 0 }, priority, std::cmp::Reverse(relevance))
+            let native_research_priority = if native_catalog && rank_relevance && public {
+                let visible = node["bbox"]["in_viewport"].as_bool() == Some(true);
+                let actions = node["native_research_actions"].as_array();
+                let allows = |kind: &str| actions.is_some_and(|a| a.iter().any(|v| v.as_str() == Some(kind)));
+                if priority <= 1 { priority }
+                else if relevance >= 4 && visible && node["tag"] == "a" && allows("click") { 2 }
+                else if relevance > 0 && node["tag"] == "a" && allows("click") { 3 }
+                else if allows("enter") && node["search_state"] == "filled" { 4 }
+                else if allows("type_text") && node["search_state"] == "empty" { 5 }
+                else if priority == 2 { 6 } else { 7 }
+            } else { priority };
+            (if read_only && !public { 1 } else { 0 }, native_research_priority, std::cmp::Reverse(relevance))
         });
         let mut aliases = HashMap::new();
         let mut seen = std::collections::HashSet::new();
@@ -3199,6 +3218,14 @@ User text: <text>{}</text>"#,
             if node["is_submit"].as_bool() == Some(true) {
                 view["submit"] = json!(true);
             }
+            if let Some(allowed) = node["native_research_actions"].as_array() {
+                view["actions"] = json!(allowed);
+                let path = node["href"].as_str().and_then(|h| Url::parse(h).ok())
+                    .map(|u| u.path().replace(['-', '_', '/'], " ")).unwrap_or_default();
+                let text = format!("{label} {path}");
+                view["objective_match"] = json!(crate::agent::semantic_core::stage_relevance(
+                    original_goal, stage_objective, &text));
+            }
             if let Some(href) = node["href"].as_str() {
                 view["href"] = json!(href
                     .chars()
@@ -3247,6 +3274,14 @@ User text: <text>{}</text>"#,
                 }
                 if c["sensitive"] == true {
                     prompt.push_str("[protected]");
+                }
+                if let Some(allowed) = c["actions"].as_array() {
+                    prompt.push_str(" [");
+                    prompt.push_str(&allowed.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(","));
+                    if c["objective_match"].as_u64().unwrap_or(0) > 0 {
+                        prompt.push_str("; matches current objective");
+                    }
+                    prompt.push(']');
                 }
                 prompt.push('\n');
             }
@@ -3660,6 +3695,9 @@ User text: <text>{}</text>"#,
                 }
             }
         }
+        // The host preflight is per affordance, not just per control. Every
+        // provider uses the same final intersection, including specialized
+        // schema rewrites above. Missing metadata keeps the legacy contract.
         variants.retain_mut(|v| {
             let kind = v["properties"]["type"]["enum"][0]
                 .as_str()
@@ -3675,7 +3713,17 @@ User text: <text>{}</text>"#,
                 choices.retain(|a| {
                     a.as_str()
                         .and_then(|a| aliases.get(a))
-                        .is_some_and(|id| !excluded(&kind, id, key.as_deref()))
+                        .is_some_and(|id| {
+                            let affordance = match (kind.as_str(), key.as_deref()) {
+                                ("press_key", Some("Enter")) => "enter",
+                                ("press_key", Some("Escape")) => "escape",
+                                _ => kind.as_str(),
+                            };
+                            !excluded(&kind, id, key.as_deref())
+                                && nodes.iter().find(|n| n["node_id"].as_str() == Some(id.as_str()))
+                                    .is_some_and(|node| node["native_research_actions"].as_array()
+                                        .is_none_or(|allowed| allowed.iter().any(|a| a.as_str() == Some(affordance))))
+                        })
                 });
                 return !choices.is_empty();
             }
@@ -4784,6 +4832,49 @@ Interactive nodes JSON: {}"#,
             )
             .1
         ));
+    }
+
+    #[test]
+    fn native_research_ranking_preserves_current_requirement_in_compact_context() {
+        let mut nodes: Vec<_> = (0..12).map(|i| json!({
+            "node_id":format!("menu{i}"),"tag":"a","role":"link",
+            "label":"General documentation index","is_sensitive":false,"is_submit":false,
+            "native_research_actions":["click"],"bbox":{"in_viewport":true}
+        })).collect();
+        nodes.push(json!({"node_id":"search","tag":"input","role":"searchbox","label":"Search","search_state":"empty",
+            "is_sensitive":false,"native_research_actions":["type_text"]}));
+        nodes.push(json!({"node_id":"answer","tag":"a","role":"link","label":"Index uniqueness requirements",
+            "href":"https://docs.example.org/index-uniqueness","is_sensitive":false,"is_submit":false,
+            "native_research_actions":["click"],"bbox":{"in_viewport":true}}));
+        let raw = format!("Native objective focus: Index uniqueness requirements\nOriginal user goal: Find the database index uniqueness requirements and report the official guidance.\nAssigned stage objective: Read documentation.\nOrigin: https://docs.example.org/\nInteractive nodes JSON: {}",json!(nodes));
+        for limit in [8,24] {
+            let (prompt,schema,aliases) = ModelRouter::tiny_action_context_with_limit(&raw,limit,false);
+            assert_eq!(aliases.get("c1").map(String::as_str),Some("answer"));
+            assert!(prompt.contains("Index uniqueness requirements"));
+            assert!(ModelRouter::validated_action_from_contract(r#"{"action":{"type":"click","node_id":"c1"}}"#,&schema,&aliases).is_some());
+        }
+    }
+
+    #[test]
+    fn native_research_affordance_intersection_blocks_retyping_and_unapproved_clicks() {
+        let raw = format!("Original user goal: Find the robotics reference and report its definition.\nOrigin: https://docs.example.org/\nNative completion gate: blocked - no evidence\nInteractive nodes JSON: {}", json!([
+            {"node_id":"filled","tag":"input","role":"searchbox","label":"Search","search_state":"filled","is_sensitive":false,"native_research_actions":["enter"]},
+            {"node_id":"reference","tag":"a","role":"link","label":"Robotics reference","href":"https://docs.example.org/robotics","is_sensitive":false,"native_research_actions":["click"]}
+        ]));
+        for limit in [8,24] {
+            let (_, schema, aliases) = ModelRouter::tiny_action_context_with_limit(&raw, limit, false);
+            let search = aliases.iter().find(|(_,v)| v.as_str()=="filled").unwrap().0;
+            let reference = aliases.iter().find(|(_,v)| v.as_str()=="reference").unwrap().0;
+            for (action, allowed) in [
+                (json!({"type":"type_text","node_id":search,"text":"robotics"}),false),
+                (json!({"type":"click","node_id":search}),false),
+                (json!({"type":"press_key","node_id":search,"key":"Enter"}),true),
+                (json!({"type":"click","node_id":reference}),true),
+            ] {
+                let raw = json!({"action":action}).to_string();
+                assert_eq!(ModelRouter::validated_action_from_contract(&raw,&schema,&aliases).is_some(),allowed,"{raw}");
+            }
+        }
     }
 
     #[test]

@@ -222,6 +222,80 @@ fn prerequisite_candidate_allowed(
     crate::agent::objective_gate::check(goal, initial_origin, snapshot, objectives, action).is_ok()
 }
 
+/// Preflight the exact read-only affordances before the provider assigns aliases.
+/// A probe is never dispatched; generated text and all effects are still
+/// independently checked by the normal binder, specialist and policy.
+fn research_action_catalog(
+    goal: &str,
+    initial_origin: &str,
+    snapshot: &DomSnapshot,
+    objectives: &crate::agent::semantic_core::ObjectiveLedger,
+    specialist: Specialist,
+    routes: &crate::agent::semantic_core::RouteLedger,
+    run_core: &crate::agent::semantic_core::RunCore,
+    stage: usize,
+) -> std::collections::HashMap<String, Vec<String>> {
+    let probe_text = {
+        let mut words: Vec<_> = crate::agent::semantic_core::objective_words(goal).into_iter().collect();
+        words.sort();
+        words.join(" ")
+    };
+    let mut catalog = std::collections::HashMap::new();
+    for node in &snapshot.interactive_nodes {
+        if node.is_sensitive || node.node_id.is_empty()
+            || snapshot.interactive_nodes.iter().filter(|n| n.node_id == node.node_id).count() != 1
+        { continue; }
+        let mut probes = vec![("click", BrowserAction::Click {
+            node_id: node.node_id.clone(), element_label: node.label.clone(), is_submit: node.is_submit,
+        })];
+        if matches!(node.tag.as_str(), "input" | "textarea")
+            || matches!(node.role.as_str(), "searchbox" | "combobox" | "textbox")
+        {
+            // A filled public search field should be submitted or cleared
+            // through native recovery, not repeatedly typed into unchanged.
+            if node.search_state.as_deref() != Some("filled") && !probe_text.is_empty() {
+                probes.push(("type_text", BrowserAction::TypeText {
+                    node_id: node.node_id.clone(), text: probe_text.clone(), is_sensitive: false,
+                }));
+            }
+            probes.push(("enter", BrowserAction::PressKey {
+                node_id: node.node_id.clone(), key: "Enter".into(),
+            }));
+        }
+        if matches!(node.role.as_str(), "dialog" | "alertdialog" | "listbox" | "option")
+            || snapshot.text_excerpt.starts_with("Active dialog:")
+        {
+            probes.push(("escape", BrowserAction::PressKey {
+                node_id: node.node_id.clone(), key: "Escape".into(),
+            }));
+        }
+        if node.tag == "select" {
+            // The router independently binds every exact option. A valid
+            // observed option proves this affordance is available, not that
+            // any generated option or subsequent effect is authorized.
+            for option in node.options.iter().take(16) {
+                probes.push(("select_option", BrowserAction::SelectOption {
+                    node_id: node.node_id.clone(), option_label: option.clone(),
+                }));
+            }
+        }
+        let mut permitted = Vec::new();
+        for (kind, mut action) in probes {
+            if !permitted.iter().any(|k| k == kind)
+                && bind_action_to_live_dom(&mut action, snapshot, true).is_ok()
+                && specialist.allows_on_page(&action, snapshot)
+                && !crate::agent::action_intelligence::irrelevant_control(goal, snapshot, &action)
+                && prerequisite_candidate_allowed(goal, initial_origin, snapshot, objectives, routes, &action)
+                && !run_core.failed_before(&action, snapshot, stage)
+            {
+                permitted.push(kind.to_owned());
+            }
+        }
+        if !permitted.is_empty() { catalog.insert(node.node_id.clone(), permitted); }
+    }
+    catalog
+}
+
 /// Never let a model-provided label or sensitivity flag lower the policy risk.
 /// Only fresh, observed DOM controls are eligible for click/type actions.
 fn bind_action_to_live_dom(
@@ -4235,6 +4309,17 @@ async fn run_browser_loop(
         // multi-stage task, not just research. Otherwise form/comparison
         // specialists can see controls ranked for an already finished stage.
         // Single-stage and specialized flows retain their existing rankers.
+        let research_catalog = if crate::agent::deliberation::read_only(&goal)
+            && !intelligence.managed() && catalog.is_none() && skill.is_none()
+            && orchestrator.specialist() != Specialist::Verification
+        {
+            Some(research_action_catalog(&goal, &initial_origin, &snapshot, &objectives,
+                orchestrator.specialist(), &route_ledger, &run_core, orchestrator.current))
+        } else { None };
+        let mut eligible_snapshot = snapshot.clone();
+        if let Some(catalog) = &research_catalog {
+            eligible_snapshot.interactive_nodes.retain(|node| catalog.contains_key(&node.node_id));
+        }
         let mut model_controls = if !intelligence.managed()
             && skill.is_none()
             && catalog.is_none()
@@ -4242,9 +4327,9 @@ async fn run_browser_loop(
             && orchestrator.plan.stages.len() > 2
             && orchestrator.specialist() != Specialist::Verification
         {
-            crate::agent::semantic_core::rank_for_stage(&snapshot, &goal, &semantic_focus, 36)
+            crate::agent::semantic_core::rank_for_stage(&eligible_snapshot, &goal, &semantic_focus, 36)
         } else {
-            controls_for_model(&snapshot, &goal)
+            controls_for_model(&eligible_snapshot, &goal)
         };
         for id in visual_ids.iter().rev() {
             if let Some(pos) = model_controls.iter().position(|n| &n.node_id == id) {
@@ -4291,6 +4376,9 @@ async fn run_browser_loop(
                     && !run_core.failed_before(&action, &snapshot, orchestrator.current)
             }).cloned().collect();
         }
+        if let Some(catalog) = &research_catalog {
+            model_controls.retain(|node| catalog.contains_key(&node.node_id));
+        }
         model_controls.truncate(36);
         let safe_excerpt = sanitize_untrusted_page_text(&snapshot.text_excerpt, 2400);
         let page_profile = crate::agent::page_understanding::classify(&snapshot);
@@ -4323,8 +4411,13 @@ async fn run_browser_loop(
             title = snapshot.title,
             history = recent_outcomes.iter().rev().cloned().collect::<Vec<_>>().join(" | "),
             excerpt = safe_excerpt,
-            nodes = serde_json::to_string(&model_controls)
-                .unwrap_or_default()
+            nodes = serde_json::to_string(&model_controls.iter().map(|node| {
+                let mut value = serde_json::to_value(node).unwrap_or_default();
+                if let Some(catalog) = &research_catalog {
+                    value["native_research_actions"] = serde_json::json!(catalog.get(&node.node_id).cloned().unwrap_or_default());
+                }
+                value
+            }).collect::<Vec<_>>()).unwrap_or_default()
         );
 
         if auth_recovery_attempts > 0 && crate::agent::recovery::search_results(&snapshot) {
@@ -4660,6 +4753,11 @@ async fn run_browser_loop(
             .unwrap_or("No adaptive recovery objective active");
         let plan_progress = orchestrator.plan_progress();
         let prompt_payload = format!("Native media state: {media_state}. If media is buffering or unavailable, do not repeatedly scroll or claim playback. Recover using a different observed control or video only; never invent a URL.\nNative completion gate: {completion_gate}\nPlan progress: {plan_progress}\nSemantic task: {semantic_hint}\nAdaptive recovery objective: {replan_hint}\n{}\nTask state: {task_state}\nProgress assessment: {}\nPreferred live IDs JSON: {}\nAllowed navigation JSON: {}\nFailed choices JSON: {}\n{recovery_directive}\n{prompt_payload}{vision_context}",requirements.hint(),assessment.hint(),serde_json::to_string(&preferred_ids).unwrap_or_default(),serde_json::to_string(&navigation).unwrap_or_default(),serde_json::to_string(&failed_choices).unwrap_or_default());
+        // Carry the current requirement gap through the compact provider
+        // adapter, rather than reverting to the initial planner objective.
+        let focus = semantic_focus.split_whitespace().collect::<Vec<_>>().join(" ");
+        let prompt_payload = format!("Native objective focus: {}\n{prompt_payload}",
+            focus.chars().take(380).collect::<String>());
         let prompt_payload = if named_link_scope {
             format!("Native named-link scope: active\n{prompt_payload}")
         } else {
@@ -10364,6 +10462,34 @@ mod model_controls_tests {
             search_state: None,
             bbox: None,
         }
+    }
+
+    #[test]
+    fn research_catalog_excludes_forbidden_controls_and_failed_actions_before_ranking() {
+        let goal = "Find the official robotics reference and report its definition";
+        let mut search = node("search", "Search documentation", "input");
+        search.role = "searchbox".into();
+        search.search_state = Some("filled".into());
+        let mut login = node("login", "Sign in", "a");
+        login.href = Some("https://docs.example.org/login".into());
+        let mut reference = node("reference", "Robotics reference", "a");
+        reference.href = Some("https://docs.example.org/robotics/".into());
+        let page = DomSnapshot { structure: Default::default(),
+            origin: "https://docs.example.org/".into(), title: "Docs".into(),
+            text_excerpt: "Public robotics documentation and search.".into(),
+            interactive_nodes: vec![login, search, reference] };
+        let objectives = crate::agent::semantic_core::ObjectiveLedger::new(goal);
+        let routes = crate::agent::semantic_core::RouteLedger::default();
+        let mut core = crate::agent::semantic_core::RunCore::default();
+        let catalog = research_action_catalog(goal,&page.origin,&page,&objectives,Specialist::Research,&routes,&core,0);
+        assert!(!catalog.contains_key("login"));
+        assert!(catalog["search"].contains(&"enter".to_owned()));
+        assert!(!catalog["search"].contains(&"type_text".to_owned()));
+        assert!(catalog["reference"].contains(&"click".to_owned()));
+        let action = BrowserAction::Click { node_id:"reference".into(),element_label:"Robotics reference".into(),is_submit:false };
+        core.record(core.prepare(&action,&page,0),false);
+        let catalog = research_action_catalog(goal,&page.origin,&page,&objectives,Specialist::Research,&routes,&core,0);
+        assert!(!catalog.contains_key("reference"));
     }
 
     #[test]
