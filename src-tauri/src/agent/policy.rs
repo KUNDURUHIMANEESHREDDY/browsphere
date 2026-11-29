@@ -216,8 +216,12 @@ pub fn requested_compound_page_entry_url(goal: &str) -> Option<Url> {
         .into_iter().find(|p|lower.starts_with(p))?;
     let remainder=goal.trim().get(prefix.len()..)?;
     let (token,rest)=remainder.split_once(char::is_whitespace)?;
+    // A comma attached to the URL is also a normal separator, e.g.
+    // "Visit https://example.org/docs/, open the Guide link, and report ...".
+    // Do not treat it as part of the URL or broaden the public URL checks.
     if !rest.trim_start().to_ascii_lowercase().starts_with("and ")
-        && !rest.trim_start().starts_with(',') { return None; }
+        && !rest.trim_start().starts_with(',')
+        && !token.ends_with(',') { return None; }
     let token=token.trim_end_matches(['.',',',';',')',']']);
     if !token.starts_with("https://") || goal.matches("https://").count()!=1
         || goal.contains("http://") { return None; }

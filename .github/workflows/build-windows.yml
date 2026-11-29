@@ -18,6 +18,8 @@ concurrency:
 
 jobs:
   test-and-build:
+    outputs:
+      installer_ready: ${{ steps.installer_build.outcome }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -137,6 +139,10 @@ jobs:
   clean-installed-acceptance:
     name: Verify fresh NSIS installation through WebView2
     needs: test-and-build
+    # Independently test the packaged installer even if a subsequent runtime
+    # regression fails in test-and-build. That failed job still fails the
+    # overall workflow; this condition cannot certify an unsuccessful build.
+    if: ${{ always() && needs.test-and-build.outputs.installer_ready == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 35
     permissions:

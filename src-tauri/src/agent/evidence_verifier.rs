@@ -553,7 +553,7 @@ fn recommendation_passage_covers_goal(goal: &str, passage: &str) -> bool {
 /// Narrow contract: a user-authored entry URL, an explicit named link, and
 /// one factual recommendation. A source URL is a waypoint, not a quotation.
 pub fn research_link_request(goal: &str) -> Option<(Url, String)> {
-    if !single_recommendation(goal) || !research_facets(goal).is_empty() {
+    if !research_facets(goal).is_empty() {
         return None;
     }
     let entry = super::policy::requested_compound_page_entry_url(goal)?;
@@ -569,20 +569,39 @@ pub fn research_link_request(goal: &str) -> Option<(Url, String)> {
         " then follow ",
         " and click ",
         " then click ",
+        ", open the ",
+        ", open ",
+        " and open the ",
+        " then open the ",
+        " and open ",
+        " then open ",
     ] {
         let Some(at) = lower.find(marker) else {
             continue;
         };
         let rest = goal.get(at + marker.len()..)?;
-        let end = rest.to_ascii_lowercase().find(" link")?;
+        let tail = rest.to_ascii_lowercase();
+        // Only explicit link/section labels, or a comma-delimited open
+        // instruction with a single factual report. A native same-origin
+        // anchor with exactly this label is still mandatory.
+        let (end, delimiter_len) = [" link,", " link ", " section,", " section ", ","]
+            .into_iter()
+            .filter_map(|delimiter| tail.find(delimiter).map(|i| (i, delimiter.len())))
+            .min_by_key(|(i, len)| (*i, std::cmp::Reverse(*len)))?;
         let label = rest
             .get(..end)?
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let remaining = rest.get(end + 5..)?.to_ascii_lowercase();
-        if !remaining.contains("report one ")
-            || !remaining.contains("recommendation")
+        let remaining = rest.get(end + delimiter_len..)?.to_ascii_lowercase();
+        let factual_report = ["report what ", "report why ", "report whether ", "report the "]
+            .iter()
+            .any(|prefix| remaining.contains(prefix))
+            && (remaining.contains("cite ") || remaining.contains("citing "))
+            && !["compare", " each ", " both ", "report two ", "report three "]
+                .iter().any(|word| remaining.contains(word));
+        if !(single_recommendation(goal) || factual_report)
+            || !remaining.contains("report ")
             || !(3..=64).contains(&label.len())
             || !label
                 .chars()
@@ -6310,7 +6329,16 @@ mod named_research_link_receipt_tests {
             Some("Images"),
             "marker casing must not change the parsed label"
         );
+        for (goal, label) in [
+            ("Visit https://example.org/docs/, open the Guide link, and report what the guide is for. Cite a supporting passage.", "Guide"),
+            ("Visit https://example.org/docs/, open the Naming section, and report the naming convention. Cite the official page.", "Naming"),
+            ("Visit https://example.org/docs/, open Writing and running tests, and report why the testing class is preferred. Cite the official page.", "Writing and running tests"),
+        ] {
+            assert_eq!(research_link_request(goal).map(|(_, l)| l).as_deref(), Some(label), "{goal}");
+        }
         let reject=[
+            "Visit https://example.org/docs/, open the Guide link, and report what the guide is for without sources.".to_string(),
+            "Visit https://example.org/docs/, open the Guide link, then submit a form and report what happened. Cite the page.".to_string(),
             ok("Images!"),
             ok("../../etc/passwd"),
             ok("A"),
