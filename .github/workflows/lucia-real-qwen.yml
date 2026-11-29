@@ -24,6 +24,7 @@ on:
       - 'tests/e2e/run-lucia-real-qwen.ps1'
       - 'tests/e2e/run-lucia-unfamiliar-hosted.ps1'
       - 'tests/e2e/lucia-unfamiliar-source-acceptance.cjs'
+      - 'tests/interop/playwright-native-shell.cjs'
   workflow_dispatch:
     inputs:
       unfamiliar_sites:
