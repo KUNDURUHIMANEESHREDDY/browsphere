@@ -63,6 +63,9 @@ try {
     if (-not ($catalog.models | Where-Object { $_.name -eq $Model -or $_.model -eq $Model })) {
         throw 'The downloaded Qwen model was not listed in Ollama'
     }
+    if (-not ($catalog.models | Where-Object { $_.name -eq 'lfm3:1.7b' -or $_.model -eq 'lfm3:1.7b' })) {
+        throw 'The downloaded independent supervisor model was not listed in Ollama'
+    }
     if ($UnfamiliarSites) {
         # A successfully downloaded model is not proof that it can respond
         # within Lucia's actual inference deadline. Exercise the genuine
@@ -108,7 +111,7 @@ try {
         $attempts=$Repetitions * $siteCount
         Write-Host ("Running {0} genuine-model trial(s); scenario={1}; no unverified trial counts as success." -f $attempts,$Scenario)
         $resultPath=Join-Path $env:RUNNER_TEMP 'lucia-unfamiliar-evidence.json'
-        & (Join-Path $root 'tests\e2e\run-lucia-unfamiliar-hosted.ps1') -ExecutablePath (Join-Path $root 'target\release\browsphere-core.exe') -Scenario $Scenario -Repetitions $Repetitions -ActionModel $Model -SupervisorModel $Model -ReportPath $resultPath
+        & (Join-Path $root 'tests\e2e\run-lucia-unfamiliar-hosted.ps1') -ExecutablePath (Join-Path $root 'target\release\browsphere-core.exe') -Scenario $Scenario -Repetitions $Repetitions -ActionModel $Model -SupervisorModel 'lfm3:1.7b' -ReportPath $resultPath
         if ($LASTEXITCODE -ne 0) {
             throw "Real Qwen unfamiliar-site acceptance failed; resource blocks and unverified outcomes are not passes."
         }
