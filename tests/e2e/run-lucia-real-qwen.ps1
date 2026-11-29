@@ -3,7 +3,7 @@
 param(
   [string]$Model = 'qwen3.5:0.8b',
   [switch]$UnfamiliarSites,
-  [ValidateSet('all','webdev','w3c')][string]$Scenario='all',
+  [ValidateSet('all','docs15','webdev','w3c','go','rustapi','django','postgres','sqlite')][string]$Scenario='all',
   [ValidateRange(1,3)][int]$Repetitions=3
 )
 $ErrorActionPreference = 'Stop'
@@ -104,17 +104,20 @@ try {
             done_reason=[string]$probe.done_reason
         }
         Write-Host ('REAL_QWEN_PREFLIGHT '+($metrics|ConvertTo-Json -Compress))
-        $attempts=$Repetitions * $(if($Scenario -eq 'all'){2}else{1})
+        $siteCount=$(if($Scenario -eq 'all'){2}elseif($Scenario -eq 'docs15'){5}else{1})
+        $attempts=$Repetitions * $siteCount
         Write-Host ("Running {0} genuine-model trial(s); scenario={1}; no unverified trial counts as success." -f $attempts,$Scenario)
         $resultPath=Join-Path $env:RUNNER_TEMP 'lucia-unfamiliar-evidence.json'
         & (Join-Path $root 'tests\e2e\run-lucia-unfamiliar-hosted.ps1') -ExecutablePath (Join-Path $root 'target\release\browsphere-core.exe') -Scenario $Scenario -Repetitions $Repetitions -ActionModel $Model -SupervisorModel $Model -ReportPath $resultPath
         if ($LASTEXITCODE -ne 0) {
             throw "Real Qwen unfamiliar-site acceptance failed; resource blocks and unverified outcomes are not passes."
         }
-        if($Scenario -eq 'all' -and $Repetitions -eq 3) {
+        if($Scenario -eq 'docs15' -and $Repetitions -eq 3) {
+            Write-Host 'PASS: Fifteen independent real-Qwen documentation task completions were source-verified.'
+        } elseif($Scenario -eq 'all' -and $Repetitions -eq 3) {
             Write-Host 'PASS: Six independent real-Qwen unfamiliar-site task completions were source-verified.'
         } else {
-            Write-Host 'DIAGNOSTIC_PASS: limited trial(s) passed; full 6/6 release acceptance has NOT run.'
+            Write-Host 'DIAGNOSTIC_PASS: limited trial(s) passed; neither the full 6-run legacy gate nor the 15-run documentation matrix was executed.'
         }
     } else {
         Write-Host 'Running genuine Qwen decisions through native WebView2 fixture integration.'

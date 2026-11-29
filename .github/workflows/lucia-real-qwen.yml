@@ -7,6 +7,7 @@ on:
   # trigger a multi-gigabyte real-model pull on main or other PRs.
   push:
     branches:
+      - main
       - feature/browsphere-runtime-security-model-gates-20261127
       - feature/lucia-upstream-action-observability-20261127
       - feature/browsphere-upstream-full-integration-20261127
@@ -26,7 +27,7 @@ on:
   workflow_dispatch:
     inputs:
       unfamiliar_sites:
-        description: "Use genuine Qwen for three source-verified runs each on web.dev and W3C"
+        description: "Use genuine Qwen for repeated source-verified public documentation tasks"
         required: false
         default: false
         type: boolean
@@ -37,8 +38,14 @@ on:
         type: choice
         options:
           - all
+          - docs15
           - webdev
           - w3c
+          - go
+          - rustapi
+          - django
+          - postgres
+          - sqlite
       repetitions:
         description: 'Independent trials per selected website'
         required: true
@@ -57,8 +64,9 @@ concurrency:
 
 jobs:
   native-real-qwen:
+    if: github.event_name == 'workflow_dispatch' || github.ref != 'refs/heads/main' || contains(github.event.head_commit.message, '[docs15]')
     runs-on: windows-latest
-    timeout-minutes: 100
+    timeout-minutes: 150
     steps:
       - name: Checkout application
         uses: actions/checkout@v4
@@ -112,9 +120,11 @@ jobs:
 
       - name: Run actual Qwen 3.5 0.8B through native Windows WebView2
         shell: pwsh
-        timeout-minutes: 30
+        timeout-minutes: 75
         run: |
-          if ($env:GITHUB_REF -eq 'refs/heads/fix/lucia-qwen-upstream-ollama-action-budget-20261127' -and
+          if ($env:GITHUB_REF -eq 'refs/heads/main' -and '${{ github.event_name }}' -eq 'push') {
+            ./tests/e2e/run-lucia-real-qwen.ps1 -UnfamiliarSites -Scenario docs15 -Repetitions 3
+          } elseif ($env:GITHUB_REF -eq 'refs/heads/fix/lucia-qwen-upstream-ollama-action-budget-20261127' -and
               '${{ github.event_name }}' -eq 'push') {
             # Per-change evidence: ONE trial on each unfamiliar site. Even if
             # both pass, this is not the six-run release acceptance gate.

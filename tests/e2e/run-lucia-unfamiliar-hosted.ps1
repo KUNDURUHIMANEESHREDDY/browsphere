@@ -3,7 +3,7 @@
 # Each attempt uses a fresh WebView2 profile, port and native app process.
 # A pass requires the JS harness's evidence-checked completed status.
 param(
-  [ValidateSet('all','webdev','w3c')][string]$Scenario='all',
+  [ValidateSet('all','docs15','webdev','w3c','go','rustapi','django','postgres','sqlite')][string]$Scenario='all',
   [ValidateRange(1,10)][int]$Repetitions=2,
   [ValidateRange(60,280)][int]$AttemptBudgetSeconds=175,
   [int]$BaseCdpPort=9740,
@@ -26,15 +26,26 @@ $workingDirectory=(Split-Path -Parent $ExecutablePath)
 $policyPath='HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
 $policyName=[IO.Path]::GetFileName($ExecutablePath)
 $priorEnvironment=@{}
-foreach($name in @('APPDATA','LOCALAPPDATA','WEBVIEW2_USER_DATA_FOLDER','WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','LUCIA_CDP_PORT','LUCIA_TEST_GOAL','LUCIA_EXPECTED_HOSTS','LUCIA_EXPECTED_SOURCE_URL','LUCIA_TEST_ACTION_MODEL','LUCIA_TEST_SUPERVISOR_MODEL','LUCIA_REQUIRE_RECOVERY','LUCIA_TEST_ATTEMPT_TIMEOUT_MS','LUCIA_TEST_RESEARCH_DIAGNOSTIC')){
+foreach($name in @('APPDATA','LOCALAPPDATA','WEBVIEW2_USER_DATA_FOLDER','WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','BROWSPHERE_E2E_CDP','LUCIA_CDP_PORT','LUCIA_TEST_GOAL','LUCIA_EXPECTED_HOSTS','LUCIA_EXPECTED_SOURCE_URL','LUCIA_EXPECTED_EVIDENCE_TERMS','LUCIA_TEST_ACTION_MODEL','LUCIA_TEST_SUPERVISOR_MODEL','LUCIA_REQUIRE_RECOVERY','LUCIA_TEST_ATTEMPT_TIMEOUT_MS','LUCIA_TEST_RESEARCH_DIAGNOSTIC')){
     $priorEnvironment[$name]=[Environment]::GetEnvironmentVariable($name,'Process')
 }
 if(-not $ReportPath){$ReportPath=Join-Path $root 'logs\lucia-unfamiliar-reliability.json'}
-$cases=@(
-  @{name='webdev';hosts='web.dev';url='https://web.dev/learn/accessibility';goal='Visit https://web.dev/learn/accessibility and report one specific recommendation from the official Learn Accessibility guide, citing a supporting passage from that exact website.'},
-  @{name='w3c';hosts='w3.org';url='https://www.w3.org/WAI/tutorials/images/';goal='Visit https://www.w3.org/WAI/tutorials/images/ and report one specific accessibility recommendation for informative images, citing the observed official W3C source.'}
+$legacyCases=@(
+  @{name='webdev';hosts='web.dev';url='https://web.dev/learn/accessibility';terms='';goal='Visit https://web.dev/learn/accessibility and report one specific recommendation from the official Learn Accessibility guide, citing a supporting passage from that exact website.'},
+  @{name='w3c';hosts='w3.org';url='https://www.w3.org/WAI/tutorials/images/';terms='';goal='Visit https://www.w3.org/WAI/tutorials/images/ and report one specific accessibility recommendation for informative images, citing the observed official W3C source.'}
 )
-if($Scenario -ne 'all'){$cases=@($cases | Where-Object {$_.name -eq $Scenario})}
+$docsCases=@(
+  @{name='go';hosts='go.dev';url='https://go.dev/doc/effective_go';terms='clear;idiomatic';goal='Visit https://go.dev/doc/, open the Effective Go documentation link, and report what the official Effective Go guide is for. Cite a supporting passage from the Effective Go page.'},
+  @{name='rustapi';hosts='rust-lang.github.io';url='https://rust-lang.github.io/api-guidelines/naming.html';terms='uppercamelcase;snake case';goal='Visit https://rust-lang.github.io/api-guidelines/, open the Naming section, and report the official naming convention for type-level and value-level constructs. Cite the Naming page.'},
+  @{name='django';hosts='docs.djangoproject.com';url='https://docs.djangoproject.com/en/6.1/topics/testing/overview/';terms='unittest;testcase';goal='Visit https://docs.djangoproject.com/en/6.1/topics/testing/, open Writing and running tests, and report why django.test.TestCase is preferred when tests access the database. Cite the official Django page.'},
+  @{name='postgres';hosts='postgresql.org';url='https://www.postgresql.org/docs/current/ddl-constraints.html';terms='check;null';goal='Visit the current PostgreSQL Constraints documentation and report whether a CHECK constraint rejects a row when its expression evaluates to NULL, plus what constraint should be used when NULL values must be forbidden. Cite the official PostgreSQL page.'},
+  @{name='sqlite';hosts='sqlite.org';url='https://www.sqlite.org/foreignkeys.html';terms='unique;parent key';goal='Visit https://www.sqlite.org/docs.html, open Foreign Key Support, find Required and Suggested Database Indexes, and report the index requirement for a parent key that is not the primary key. Cite the official SQLite page.'}
+)
+$allCases=@($legacyCases)+@($docsCases)
+if($Scenario -eq 'all'){$cases=@($legacyCases)}
+elseif($Scenario -eq 'docs15'){$cases=@($docsCases)}
+else{$cases=@($allCases | Where-Object {$_.name -eq $Scenario})}
+if($cases.Count -eq 0){throw "No acceptance cases selected for scenario $Scenario"}
 $records=[System.Collections.Generic.List[object]]::new()
 # Persist partial evidence after EVERY run. A CI deadline must not destroy
 # earlier trial verdicts just because the sixth task was interrupted.
@@ -94,11 +105,13 @@ foreach($case in $cases){
       $env:APPDATA=Join-Path $profile 'Roaming'
       $env:LOCALAPPDATA=Join-Path $profile 'Local'
       $env:WEBVIEW2_USER_DATA_FOLDER=Join-Path $profile 'WebView2'
+      $env:BROWSPHERE_E2E_CDP='1'
       $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=$port --remote-allow-origins=*"
       $env:LUCIA_CDP_PORT="$port"
       $env:LUCIA_TEST_GOAL=$case.goal
       $env:LUCIA_EXPECTED_HOSTS=$case.hosts
       $env:LUCIA_EXPECTED_SOURCE_URL=$case.url
+      $env:LUCIA_EXPECTED_EVIDENCE_TERMS=$case.terms
       $env:LUCIA_TEST_ACTION_MODEL=$ActionModel
       $env:LUCIA_TEST_SUPERVISOR_MODEL=$SupervisorModel
       $env:LUCIA_REQUIRE_RECOVERY=if($RequireRecovery){'1'}else{'0'}
@@ -162,7 +175,7 @@ foreach($case in $cases){
         }
       }
       if($createdPolicy){Remove-ItemProperty -Path $policyPath -Name $policyName -ErrorAction SilentlyContinue}
-      foreach($name in 'APPDATA','LOCALAPPDATA','WEBVIEW2_USER_DATA_FOLDER','WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','LUCIA_CDP_PORT','LUCIA_TEST_GOAL','LUCIA_EXPECTED_HOSTS','LUCIA_EXPECTED_SOURCE_URL','LUCIA_TEST_ACTION_MODEL','LUCIA_TEST_SUPERVISOR_MODEL','LUCIA_REQUIRE_RECOVERY','LUCIA_TEST_ATTEMPT_TIMEOUT_MS','LUCIA_TEST_RESEARCH_DIAGNOSTIC'){
+      foreach($name in 'APPDATA','LOCALAPPDATA','WEBVIEW2_USER_DATA_FOLDER','WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','BROWSPHERE_E2E_CDP','LUCIA_CDP_PORT','LUCIA_TEST_GOAL','LUCIA_EXPECTED_HOSTS','LUCIA_EXPECTED_SOURCE_URL','LUCIA_EXPECTED_EVIDENCE_TERMS','LUCIA_TEST_ACTION_MODEL','LUCIA_TEST_SUPERVISOR_MODEL','LUCIA_REQUIRE_RECOVERY','LUCIA_TEST_ATTEMPT_TIMEOUT_MS','LUCIA_TEST_RESEARCH_DIAGNOSTIC'){
         [Environment]::SetEnvironmentVariable($name,$priorEnvironment[$name],'Process')
       }
       # The disposable profile is never re-used; cleanup is best-effort.

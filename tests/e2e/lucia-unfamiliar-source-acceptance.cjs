@@ -16,6 +16,8 @@ const actionModel=selectedModel('LUCIA_TEST_ACTION_MODEL','qwen2.5:3b-instruct')
 const supervisorModel=selectedModel('LUCIA_TEST_SUPERVISOR_MODEL','lfm3:1.7b');
 const expected=(process.env.LUCIA_EXPECTED_HOSTS||'').split(',').map(s=>s.trim().toLowerCase()).filter(Boolean);
 const expectedSource=process.env.LUCIA_EXPECTED_SOURCE_URL||'';
+const expectedEvidenceTerms=(process.env.LUCIA_EXPECTED_EVIDENCE_TERMS||'')
+  .split(';').map(s=>s.trim().toLowerCase()).filter(Boolean);
 const requireRecovery=process.env.LUCIA_REQUIRE_RECOVERY==='1';
 const port=Number(process.env.LUCIA_CDP_PORT||9696);
 const now=()=>new Date().toISOString();
@@ -220,6 +222,11 @@ async function main(){
        return got.origin===want.origin&&(actual===prefix||actual.startsWith(prefix+'/'));
      }catch{return false}
    });
+   const normalizeEvidence=value=>String(value||'').toLowerCase()
+     .replace(/[^a-z0-9]+/g,' ').replace(/\s+/g,' ').trim();
+   const verifiedQuoteText=normalizeEvidence(findings.map(f=>f.quote||'').join(' '));
+   const missingEvidenceTerms=expectedEvidenceTerms.filter(term=>
+     !verifiedQuoteText.includes(normalizeEvidence(term)));
    const requiresFree=goal.split(/[^A-Za-z0-9]+/).some(w=>w.toLowerCase()==='free');
    const paidUpgradeQuote=requiresFree&&findings.some(f=>
      /everything (?:in|from) free(?: forever)?,\s*(?:plus|and)|per user\s*(?:\/|per)\s*month|billed annually|billed yearly/i.test(f.quote||''));
@@ -254,13 +261,13 @@ async function main(){
      }catch{};
    }
    const passed=final.launches.length===1&&final.launches[0].goal===goal&&Boolean(runId)
-     &&finalStatus==='completed'&&Boolean(report)&&!missingHosts.length&&sourcePathVerified
+     &&finalStatus==='completed'&&Boolean(report)&&!missingHosts.length&&sourcePathVerified&&!missingEvidenceTerms.length
      &&!paidUpgradeQuote&&!paidSummary&&!missingFreeProof.length&&!missingCapacityProof.length&&!incompleteSummary
      &&(!requiresReport||artifactReadbackVerified)
      &&findings.length>0&&findings.every(f=>f.url&&f.quote&&f.claim)
      &&(expectedSource?genuineResearchSelections.length>0:genuineModelUsed)
      &&(problemIndex<0||recoveryVerified)&&(!requireRecovery||recoveryVerified);
-   console.log('ORCHESTRATOR_RESULT',JSON.stringify({passed,status:finalStatus||'timed_out',attemptTimedOut,attemptBudgetMs,runId,actions:evs.filter(e=>e.kind==='agent:trace').length,errors,replans:replanCount,supervisorReviews,stalledObservations,specialistStages,failedActions,modelPerformance,verifierModels,recoveryStages,requireRecovery,recoveryVerified,genuineModelUsed,genuineModelActions:genuineModelActions.length,genuineResearchSelections:genuineResearchSelections.length,progress,lastFactDependencies,factDependencyHistory:factDependencyHistory.slice(-8),findings:findings.length,hosts,missingHosts,expectedSource,sourcePathVerified,paidUpgradeQuote,paidSummary,missingFreeProof,missingCapacityProof,incompleteSummary,requiresReport,artifactReadbackVerified,summary:report?.summary?.slice(0,500)}));
+   console.log('ORCHESTRATOR_RESULT',JSON.stringify({passed,status:finalStatus||'timed_out',attemptTimedOut,attemptBudgetMs,runId,actions:evs.filter(e=>e.kind==='agent:trace').length,errors,replans:replanCount,supervisorReviews,stalledObservations,specialistStages,failedActions,modelPerformance,verifierModels,recoveryStages,requireRecovery,recoveryVerified,genuineModelUsed,genuineModelActions:genuineModelActions.length,genuineResearchSelections:genuineResearchSelections.length,progress,lastFactDependencies,factDependencyHistory:factDependencyHistory.slice(-8),findings:findings.length,hosts,missingHosts,expectedSource,sourcePathVerified,expectedEvidenceTerms,missingEvidenceTerms,paidUpgradeQuote,paidSummary,missingFreeProof,missingCapacityProof,incompleteSummary,requiresReport,artifactReadbackVerified,summary:report?.summary?.slice(0,500)}));
    if(!passed)throw Error('Native task failed one or more end-to-end criteria');
  }finally{
    try{await evaluate("window.__TAURI__.core.invoke('cancel_agent_run')")}catch{}
