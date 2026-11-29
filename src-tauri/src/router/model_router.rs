@@ -2516,6 +2516,22 @@ User text: <text>{}</text>"#,
         }
     }
 
+    /// Compact models use fast JSON on the first attempt. A rejected proposal
+    /// must get a genuinely constrained retry against the SAME alias catalogue.
+    /// Only a provider's explicit schema-decoder rejection permits JSON fallback.
+    fn local_action_format(
+        bounded: bool,
+        attempt: usize,
+        schema_rejected: bool,
+        schema: &serde_json::Value,
+    ) -> serde_json::Value {
+        if schema_rejected || (bounded && attempt == 0) {
+            json!("json")
+        } else {
+            schema.clone()
+        }
+    }
+
     // Reuse Lucia's existing schema-constrained, native-DOM-bound action lane
     // for CPU Qwen 3B instead of asking it to generate a long generic action.
     // Stagehand remains a separately permissioned upstream research provider;
@@ -2619,19 +2635,18 @@ User text: <text>{}</text>"#,
                 contract_prompt.clone()
             };
             let mut rejection = "Invalid action JSON or required parameters";
+            let mut schema_rejected = false;
+            let bounded = Self::bounded_local_action_model(&self.config.ollama_model);
             // Two bounded inference attempts, neither executes browser actions.
             for attempt in 0..2 {
                 let prompt = if attempt == 0 {
                     concise.clone()
                 } else {
-                    format!("Previous proposal rejected: {rejection}. Choose a valid next action using the current observation.\n{concise}")
+                    format!("Previous proposal rejected: {rejection}. Return one JSON object with a nested action object, its exact type and required parameters. Use node_id only from the listed aliases. Do not invent a target or claim completion.\n{concise}")
                 };
-                // The same native contract is enforced for all providers; CPU Qwen uses JSON mode to avoid slow grammar decoding.
-                let format = if Self::bounded_local_action_model(&self.config.ollama_model) || attempt > 0 {
-                    json!("json")
-                } else {
-                    action_schema.clone()
-                };
+                // Retry invalid JSON-mode actions with the real native grammar,
+                // not another unconstrained guess. No new alias is introduced.
+                let format = Self::local_action_format(bounded, attempt, schema_rejected, &action_schema);
                 let mut body = json!({
                     "model": self.config.ollama_model,
                     "system": system_prompt,
@@ -2670,7 +2685,8 @@ User text: <text>{}</text>"#,
                 if attempt == 0 && matches!(resp.status().as_u16(), 400 | 422) {
                     // An older decoder may reject oneOf/anyOf schemas. Retry
                     // once in standard JSON mode; never skip native validation.
-                    rejection = "Provider rejected structured-output decoding";
+                    schema_rejected = body["format"].is_object();
+                    rejection = "Provider rejected action response format";
                     continue;
                 }
                 let resp = resp.error_for_status().map_err(|e| {
@@ -3070,20 +3086,46 @@ User text: <text>{}</text>"#,
             .lines()
             .find_map(|l| l.strip_prefix("Allowed navigation JSON: "))
             .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok());
-        // Keep current options first, then grounded reviewer/vision suggestions.
+        // Rank before compact truncation, not after assigning aliases.
+        // Preserve option/form priorities; for read-only research reuse the
+        // same goal/stage relevance functions as the native orchestrator.
+        let original_goal = raw.lines()
+            .find_map(|line| line.strip_prefix("Original user goal:")).unwrap_or_default();
+        let stage_objective = raw.lines()
+            .find_map(|line| line.strip_prefix("Assigned stage objective:")).unwrap_or_default();
+        let read_only = crate::agent::deliberation::read_only(original_goal);
+        let lower_goal = original_goal.to_ascii_lowercase();
+        // First-result tasks depend on observed reading order, not the
+        // apparent relevance of later search results.
+        let rank_relevance = read_only
+            && !(lower_goal.contains("first") && lower_goal.contains("result"));
+        let named = crate::agent::evidence_verifier::research_link_request(original_goal)
+            .map(|(_, label)| label);
         nodes.sort_by_key(|node| {
-            if node["role"] == "option" {
+            let label = node["label"].as_str().unwrap_or_default();
+            let public = node["is_sensitive"].as_bool() == Some(false)
+                && node["is_submit"].as_bool() != Some(true);
+            let priority = if node["role"] == "option" {
                 0
-            } else if node["node_id"]
-                .as_str()
-                .is_some_and(|id| preferred.iter().any(|p| p == id))
-            {
+            } else if public && node["tag"] == "a" && named.as_ref().is_some_and(|name|
+                crate::agent::evidence_verifier::research_link_label_matches(name, label)) {
                 1
-            } else if node["search_state"].is_string() {
+            } else if node["node_id"].as_str()
+                .is_some_and(|id| preferred.iter().any(|p| p == id)) {
                 2
-            } else {
+            } else if node["search_state"].is_string() {
                 3
-            }
+            } else {
+                4
+            };
+            let relevance = if rank_relevance && public {
+                let path = node["href"].as_str().and_then(|s| Url::parse(s).ok())
+                    .map(|u| u.path().replace(['-', '_', '/'], " ")).unwrap_or_default();
+                let text = format!("{label} {path}");
+                3 * crate::agent::semantic_core::stage_relevance(original_goal, stage_objective, &text)
+                    + crate::agent::semantic_core::relevance(original_goal, &text)
+            } else { 0 };
+            (if read_only && !public { 1 } else { 0 }, priority, std::cmp::Reverse(relevance))
         });
         let mut aliases = HashMap::new();
         let mut seen = std::collections::HashSet::new();
@@ -4758,6 +4800,41 @@ Interactive nodes JSON: {}"#,
             )
             .1
         ));
+    }
+
+    #[test]
+    fn invalid_compact_proposal_retries_with_native_grammar() {
+        let (_, schema, aliases) = ModelRouter::tiny_action_context_with_limit(
+            &tiny_search_fixture(), 8, false);
+        assert_eq!(ModelRouter::local_action_format(true, 0, false, &schema), json!("json"));
+        assert_eq!(ModelRouter::local_action_format(true, 1, false, &schema), schema);
+        assert_eq!(ModelRouter::local_action_format(false, 0, false, &schema), schema);
+        assert_eq!(ModelRouter::local_action_format(false, 1, false, &schema), schema);
+        assert_eq!(ModelRouter::local_action_format(false, 1, true, &schema), json!("json"));
+        assert!(ModelRouter::validated_action_from_contract(
+            r#"{"action":{"type":"click","node_id":"c99"}}"#, &schema, &aliases).is_none());
+    }
+
+    #[test]
+    fn explicit_named_document_is_not_lost_to_compact_truncation() {
+        let mut nodes: Vec<_> = (0..16).map(|i| json!({
+            "node_id":format!("menu-{i}"), "tag":"a", "role":"link",
+            "label":format!("Menu item {i}"), "is_sensitive":false, "is_submit":false
+        })).collect();
+        nodes.push(json!({"node_id":"actual-naming", "tag":"a","role":"link",
+            "label":"1. Naming", "href":"https://example.org/docs/naming.html",
+            "is_sensitive":false,"is_submit":false}));
+        let raw = format!("Original user goal: Visit https://example.org/docs/index.html and follow the Naming link, then report one recommendation about names, citing a supporting passage.\nAssigned stage objective: Read Naming.\nOrigin: https://example.org/docs/index.html\nInteractive nodes JSON: {}", json!(nodes));
+        for limit in [8, 24] {
+            let (prompt, schema, aliases) = ModelRouter::tiny_action_context_with_limit(&raw, limit, false);
+            assert_eq!(aliases.get("c1").map(String::as_str), Some("actual-naming"));
+            assert!(prompt.contains("1. Naming"));
+            let (_, action) = ModelRouter::validated_action_from_contract(
+                r#"{"action":{"type":"click","node_id":"c1"}}"#, &schema, &aliases).unwrap();
+            assert!(matches!(action, BrowserAction::Click { node_id, .. } if node_id == "actual-naming"));
+            assert!(ModelRouter::validated_action_from_contract(
+                r#"{"action":{"type":"click","node_id":"actual-naming"}}"#, &schema, &aliases).is_none());
+        }
     }
 
     #[test]

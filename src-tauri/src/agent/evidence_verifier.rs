@@ -638,7 +638,7 @@ fn research_link_path_allowed(entry: &Url, dest: &Url) -> bool {
 /// Exact user labels may include a generic document-type suffix which the
 /// anchor omits. Treat all matching forms as one equivalence class; conflicting
 /// targets still fail closed, including offscreen matches.
-fn research_link_label_matches(requested: &str, observed: &str) -> bool {
+pub(crate) fn research_link_label_matches(requested: &str, observed: &str) -> bool {
     let requested = normalized(requested);
     let observed = normalized(observed);
     // Numbered documentation tables of contents often prepend a section

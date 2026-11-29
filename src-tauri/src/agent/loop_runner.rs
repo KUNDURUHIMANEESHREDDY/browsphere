@@ -4234,6 +4234,22 @@ async fn run_browser_loop(
                 model_controls.insert(0, n.clone());
             }
         }
+        // The compact transport must not lose a user-named documentation
+        // link when the general relevance filter truncates the observed DOM.
+        // This is ranking only: the full fresh snapshot, unique anchor
+        // binding, destination policy and native receipt remain authoritative.
+        if let Some((_, label)) = crate::agent::evidence_verifier::research_link_request(&goal) {
+            let mut named: Vec<_> = snapshot.interactive_nodes.iter()
+                .filter(|node| node.tag.eq_ignore_ascii_case("a")
+                    && !node.is_sensitive && !node.is_submit
+                    && crate::agent::evidence_verifier::research_link_label_matches(&label, &node.label))
+                .cloned().collect();
+            named.sort_by_key(|node| !node.bbox.as_ref().is_some_and(|b| b.in_viewport));
+            named.truncate(8);
+            model_controls.retain(|node| !named.iter().any(|candidate| candidate.node_id == node.node_id));
+            named.append(&mut model_controls);
+            model_controls = named;
+        }
         model_controls.truncate(36);
         let safe_excerpt = sanitize_untrusted_page_text(&snapshot.text_excerpt, 2400);
         let page_profile = crate::agent::page_understanding::classify(&snapshot);
