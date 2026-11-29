@@ -972,7 +972,10 @@ pub async fn request_named_research_snapshot(
 }
 
 /// Only the compiled explicit-link task requests this observation. Ordinary
-// snapshots continue to suppress cross-origin hrefs.
+// snapshots continue to suppress cross-origin hrefs. The larger bounded node
+// budget is scoped here so long documentation indexes cannot hide the exact
+// user-named link while ordinary observations remain at 120 controls.
+const EXPLICIT_LINK_MAX_NODES: usize = 240;
 pub async fn request_explicit_link_snapshot(
     app: &tauri::AppHandle,
     label: &str,
@@ -984,7 +987,7 @@ pub async fn request_explicit_link_snapshot(
         return None;
     }
     let payload = serde_json::to_string(source).ok()?;
-    let script = build_snapshot_script(Uuid::new_v4(), 120, 24000).replace(
+    let script = build_snapshot_script(Uuid::new_v4(), EXPLICIT_LINK_MAX_NODES, 24000).replace(
         "const EXPLICIT_LINK_SOURCE = null;",
         &format!("const EXPLICIT_LINK_SOURCE = {payload};"),
     );
@@ -1064,6 +1067,14 @@ mod dialog_root_regression {
         assert!(script.contains("\"DIALOG\""));
         // The inactive document is only traversed in the no-modal branch.
         assert!(script.contains("} else {"));
+    }
+
+    #[test]
+    fn explicit_link_observation_has_a_larger_but_bounded_index_budget() {
+        assert!(EXPLICIT_LINK_MAX_NODES > 120);
+        assert!(EXPLICIT_LINK_MAX_NODES <= 256);
+        let script = build_snapshot_script(Uuid::nil(), EXPLICIT_LINK_MAX_NODES, 24000);
+        assert!(script.contains("const MAX_NODES = 240;"));
     }
 
     #[test]

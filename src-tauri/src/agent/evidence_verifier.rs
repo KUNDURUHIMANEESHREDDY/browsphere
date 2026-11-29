@@ -456,11 +456,36 @@ fn single_recommendation(goal: &str) -> bool {
         && super::deliberation::explicit_research_sources(goal).len() <= 1
 }
 
+/// Purpose questions need a passage that actually states intended use or
+/// scope, not merely one that repeats the document/topic name. This is only
+/// a lexical floor; the independent semantic reviewer still decides support.
+fn purpose_question(goal: &str) -> bool {
+    let g = normalized(goal);
+    (g.contains("report what ") && g.contains(" is for"))
+        || g.contains("report the purpose")
+        || g.contains("what is the purpose")
+        || g.contains("what the purpose")
+}
+
+fn purpose_passage_covers_goal(passage: &str) -> bool {
+    let p = normalized(passage);
+    [
+        "gives ", "provides ", "offers ", "describes ", "explains ", "covers ",
+        "intended to ", "designed to ", "used for ", "used to ", "tips for ",
+        "guide to ", "introduction to ", "overview of ",
+    ]
+    .iter()
+    .any(|cue| p.contains(cue))
+}
+
 /// Lexical admissibility floor, not a replacement for semantic review.
 /// For a named topic, require the recommendation itself to address it.
 fn recommendation_passage_covers_goal(goal: &str, passage: &str) -> bool {
     if site_navigation_boilerplate(passage) {
         return false;
+    }
+    if purpose_question(goal) {
+        return purpose_passage_covers_goal(passage);
     }
     if !single_recommendation(goal) {
         return true;
@@ -844,10 +869,13 @@ fn research_link_candidates(
             return None;
         }
         // Offscreen equivalent links do not create ambiguity, but cannot be clicked.
+        // Offscreen rendered anchors remain eligible for the strict native
+        // dispatcher, which scrolls the exact already-approved element into
+        // view and revalidates it atomically before clicking.
         if !node
             .bbox
             .as_ref()
-            .is_some_and(|b| b.in_viewport && b.width >= 2. && b.height >= 2.)
+            .is_some_and(|b| b.width >= 2. && b.height >= 2.)
         {
             continue;
         }
@@ -6183,6 +6211,19 @@ mod measured_fact_tests {
         }
     }
     #[test]
+    fn purpose_questions_reject_topic_overlap_without_a_purpose_statement() {
+        let goal = "Visit https://example.org/docs/, open the Guide link, and report what the guide is for. Cite a supporting passage.";
+        assert!(!recommendation_passage_covers_goal(
+            goal,
+            "Although it borrows ideas from related tools, this guide has unusual properties that make its examples different."
+        ));
+        assert!(recommendation_passage_covers_goal(
+            goal,
+            "This document gives tips for writing clear, idiomatic programs."
+        ));
+    }
+
+    #[test]
     fn candidate_passages_are_exact_captured_fragments() {
         let s=source("The museum admission ticket price is INR 150 per adult. The guided tour duration is 2 hours for each group. Opening hours are 09:30 to 17:00 on weekdays.");
         for group in facet_candidates(GOAL, &s) {
@@ -6528,15 +6569,15 @@ mod named_research_link_receipt_tests {
         rect.y = 1697.;
         rect.in_viewport = false;
         assert!(
-            research_link_candidate(GOAL, &before).is_none(),
-            "offscreen links are never clicked"
+            research_link_candidate(GOAL, &before).is_some(),
+            "a rendered offscreen exact link is eligible for atomic native scroll-and-click"
         );
         assert!(
             matches!(
                 research_link_reveal_scroll(GOAL, &before),
                 Some(BrowserAction::Scroll { delta_y: 1200 })
             ),
-            "far-below exact link should use the bounded downward reveal"
+            "geometry reveal remains available as a bounded fallback"
         );
         let rect = before.interactive_nodes[0].bbox.as_mut().unwrap();
         rect.y = 497.;

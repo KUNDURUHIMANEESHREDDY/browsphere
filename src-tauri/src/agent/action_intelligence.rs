@@ -601,20 +601,27 @@ pub fn grounded_search_result_where(
                 score -= 12;
             }
         }
+        let direct_destination = destination.is_some();
         candidates.push((
             score,
             n.node_id.clone(),
             n.label.clone(),
             destination.unwrap_or_else(|| href.to_string()),
+            direct_destination,
         ));
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     candidates
         .into_iter()
-        .map(|(_, node_id, label, url)| {
-            if super::course_comparison::count(goal).is_some() {
+        .map(|(_, node_id, label, url, direct_destination)| {
+            if super::course_comparison::count(goal).is_some() || direct_destination {
+                // The destination came from an already observed, sanitized
+                // external HTTPS result. Navigate the current task tab to that
+                // exact URL instead of relying on a search-page click/redirect.
                 BrowserAction::Navigate { url }
             } else {
+                // Only unresolved provider redirects (for example Bing /ck/a)
+                // stay as live observed clicks; they never become trusted URLs.
                 BrowserAction::Click {
                     node_id,
                     element_label: label,
@@ -1137,15 +1144,38 @@ mod tests {
             Some("https://127.0.0.1/sql/insert"),
         ));
         let first = grounded_search_result(goal, &p).expect("first topical result");
-        assert!(matches!(&first,BrowserAction::Click{node_id,..} if node_id=="a"));
+        let first_url = match &first {
+            BrowserAction::Navigate { url } => url.clone(),
+            other => panic!("expected direct safe navigation, got {other:?}"),
+        };
+        assert_eq!(first_url, "https://docs.example.org/sql/insert");
         let next = grounded_search_result_where(
             goal,
             &p,
-            |a| !matches!((a,&first),(BrowserAction::Click{node_id:x,..},BrowserAction::Click{node_id:y,..}) if x==y),
+            |a| !matches!(a, BrowserAction::Navigate { url } if url == &first_url),
         );
-        assert!(matches!(next,Some(BrowserAction::Click{node_id,..}) if node_id=="b"));
+        assert!(matches!(next,Some(BrowserAction::Navigate{url}) if url=="https://other.example.org/sql/insert"));
         assert!(grounded_search_result_where(goal, &p, |_| false).is_none());
     }
+    #[test]
+    fn direct_duckduckgo_result_navigates_exact_observed_public_destination() {
+        let goal = "Visit the current PostgreSQL Constraints documentation and report whether a CHECK constraint rejects a row when its expression evaluates to NULL.";
+        let mut p = page(vec![node(
+            "pg",
+            "PostgreSQL Constraints CHECK NULL documentation",
+            Some("https://www.postgresql.org/docs/current/ddl-constraints.html"),
+        )]);
+        p.origin = "https://html.duckduckgo.com/html/?q=PostgreSQL+Constraints+CHECK+NULL".into();
+        p.title = "PostgreSQL Constraints CHECK NULL - DuckDuckGo".into();
+        p.structure.result_regions = 1;
+        p.structure.result_links = 1;
+        assert!(matches!(
+            grounded_search_result(goal, &p),
+            Some(BrowserAction::Navigate { url })
+                if url=="https://www.postgresql.org/docs/current/ddl-constraints.html"
+        ));
+    }
+
     #[test]
     fn search_result_redirect_requires_observed_topical_link() {
         let goal="Plan a Sunday outing in Bengaluru. Find family friendly attractions and ticket prices.";

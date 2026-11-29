@@ -699,12 +699,39 @@ fn research_link_script(node_id: &str, source: &str, dest: &str, label: &str, re
         const base=requested.endsWith(" documentation")?requested.slice(0,-14):"";
         return labels.some(v=>v===requested||(base.length>=3&&v===base));
       }};
-      if(el.tagName!=="A"||!el.isConnected||el.href!==expected.dest||
-        el.hasAttribute("download")||el.hasAttribute("onclick")||
-        (el.target&&el.target.toLowerCase()!=="_self")||
-        el.closest('form,[contenteditable=true],[hidden],[aria-hidden=true],[inert]')||
-        el.matches(':disabled,[aria-disabled=true]')||
-        ![normal(el.innerText),normal(el.getAttribute("aria-label")),normal(el.title)].some(t=>fold(t)===fold(expected.label)))return stop();
+      const elementApproved=()=>el.tagName==="A"&&el.isConnected&&el.href===expected.dest&&
+        !el.hasAttribute("download")&&!el.hasAttribute("onclick")&&
+        (!el.target||el.target.toLowerCase()==="_self")&&
+        !el.closest('form,[contenteditable=true],[hidden],[aria-hidden=true],[inert]')&&
+        !el.matches(':disabled,[aria-disabled=true]')&&
+        [normal(el.innerText),normal(el.getAttribute("aria-label")),normal(el.title)]
+          .some(t=>fold(t)===fold(expected.label));
+      const visible=a=>{{
+        const b=a.getBoundingClientRect(),s=getComputedStyle(a);
+        return b.width>=2&&b.height>=2&&s.display!=="none"&&s.visibility==="visible"&&
+          !a.closest('[hidden],[aria-hidden="true"],[inert]');
+      }};
+      const approvedClass=()=>{{
+        const candidates=Array.from(document.querySelectorAll('a')).filter(a=>
+          visible(a)&&[a.innerText,a.getAttribute("aria-label"),a.title].some(requestedMatch));
+        const liveHrefs=new Set(candidates.map(a=>a.href));
+        return candidates.includes(el)&&liveHrefs.size===expected.approved_hrefs.length&&
+          !expected.approved_hrefs.some(h=>!liveHrefs.has(h))&&
+          !candidates.some(a=>!expected.approved_hrefs.includes(a.href)||
+            a.hasAttribute("download")||a.hasAttribute("onclick")||
+            (a.target&&a.target.toLowerCase()!=="_self")||
+            a.closest('form,[contenteditable=true]')||a.matches('[aria-disabled=true]'));
+      }};
+      if(!elementApproved()||!approvedClass())return stop();
+      const initial=el.getBoundingClientRect(),initialStyle=getComputedStyle(el);
+      if(initialStyle.visibility!=="visible"||initialStyle.display==="none"||
+        initialStyle.pointerEvents==="none"||initial.width<2||initial.height<2)return stop();
+
+      // Handle both window scrolling and independently scrollable documentation
+      // sidebars. Revalidate the exact element and the whole approved label
+      // equivalence class after any synchronous scroll handlers run.
+      el.scrollIntoView({{block:"center",inline:"nearest",behavior:"instant"}});
+      if(location.href!==expected.source||!elementApproved()||!approvedClass())return stop();
       const r=el.getBoundingClientRect(),style=getComputedStyle(el);
       if(style.visibility!=="visible"||style.display==="none"||style.pointerEvents==="none"||r.width<2||r.height<2)return stop();
       const x=Math.max(0,r.left)+(Math.min(innerWidth,r.right)-Math.max(0,r.left))/2;
@@ -712,20 +739,6 @@ fn research_link_script(node_id: &str, source: &str, dest: &str, label: &str, re
       if(!(x>=0&&x<innerWidth&&y>=0&&y<innerHeight&&x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom))return stop();
       const hit=document.elementFromPoint(x,y);
       if(!hit||!(hit===el||el.contains(hit))||(hit!==el&&hit.closest('a,button,input,select,textarea,[role],[tabindex]')!==el))return stop();
-      const visible=a=>{{
-        const b=a.getBoundingClientRect(),s=getComputedStyle(a);
-        return b.width>=2&&b.height>=2&&s.display!=="none"&&s.visibility==="visible"&&
-          !a.closest('[hidden],[aria-hidden="true"],[inert]');
-      }};
-      const candidates=Array.from(document.querySelectorAll('a')).filter(a=>
-        visible(a)&&[a.innerText,a.getAttribute("aria-label"),a.title].some(requestedMatch));
-      const liveHrefs=new Set(candidates.map(a=>a.href));
-      if(!candidates.includes(el)||liveHrefs.size!==expected.approved_hrefs.length||
-        expected.approved_hrefs.some(h=>!liveHrefs.has(h))||
-        candidates.some(a=>!expected.approved_hrefs.includes(a.href)||
-        a.hasAttribute("download")||a.hasAttribute("onclick")||
-        (a.target&&a.target.toLowerCase()!=="_self")||
-        a.closest('form,[contenteditable=true]')||a.matches('[aria-disabled=true]')))return stop();
       el.click();
       return {{success:true,detail:"Approved named research link dispatched; destination not yet verified"}};
     }})()"#
@@ -1128,6 +1141,12 @@ mod failure_recovery_execution_tests {
         assert!(script.contains("document.elementFromPoint"));
         assert!(script.contains("location.href!==expected.source"));
         assert!(script.contains("success:true"));
+        let reveal = script.find("el.scrollIntoView").expect("exact link reveal missing");
+        let hit = script.find("document.elementFromPoint").expect("post-reveal hit test missing");
+        let click = script.find("el.click()").expect("final exact link click missing");
+        assert!(reveal < hit && hit < click, "scroll/revalidate/hit-test must precede click");
+        assert!(script.matches("approvedClass()").count() >= 2,
+            "the approved same-label href class must be checked before and after scrolling");
     }
 
     #[test]
