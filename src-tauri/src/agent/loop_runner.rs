@@ -1968,17 +1968,18 @@ async fn run_browser_loop(
     if restored_first_stage==Some(1) {
         orchestrator.resume_first_reobserved_source(&snapshot)?;
     }
+    let mut upstream_scheduler=super::upstream_scheduler::Session::new(!private_mode&&!is_child);
     let kinds:Vec<_>=orchestrator.plan.stages.iter().map(|s|if s.specialist==Specialist::Verification{GraphKind::Verification}else{GraphKind::Browser}).collect();
     let (mut graph,mut stage_nodes)=if let Some((mut g,id))=inherited_graph{
         let ids=g.expand_handoff(id,&kinds)?;(g,ids)
     }else{
         let mut g=WorkflowGraph::chain(&kinds)?;
-        if super::upstream_scheduler::start(&mut g,0,!private_mode&&!is_child,&cancel).await?{
+        if upstream_scheduler.start(&mut g,0,&cancel).await?{
             let _=app.emit("agent:upstream_schedule",serde_json::json!({"run_id":run_id,"node":0,"backend":"langgraph","revision":g.revision}));
         }
         if restored_first_stage==Some(1) {
             g.complete(0,GraphReceipt::StageGate)?;
-            if super::upstream_scheduler::start(&mut g,1,!private_mode&&!is_child,&cancel).await?{
+            if upstream_scheduler.start(&mut g,1,&cancel).await?{
                 let _=app.emit("agent:upstream_schedule",serde_json::json!({"run_id":run_id,"node":1,"backend":"langgraph","revision":g.revision}));
             }
         }
@@ -2231,7 +2232,7 @@ async fn run_browser_loop(
         if let Some(id)=recovery_observation.take(){
             graph.complete(id,GraphReceipt::NativeObservation)?;
             let id=recovery_node.context("Missing recovery action node")?;
-            if super::upstream_scheduler::start(&mut graph,id,!private_mode&&!is_child,&cancel).await?{
+            if upstream_scheduler.start(&mut graph,id,&cancel).await?{
                 let _=app.emit("agent:upstream_schedule",serde_json::json!({"run_id":run_id,"node":id,"backend":"langgraph","revision":graph.revision,"phase":"recover"}));
             }
             publish_graph!(&graph);
@@ -2956,7 +2957,7 @@ async fn run_browser_loop(
         if goal_recovery_pending && evidence_gain {
             if let Some(id)=recovery_node.take(){
                 graph.complete(id,GraphReceipt::ObservedProgress)?;
-                if super::upstream_scheduler::start(&mut graph,stage_nodes[orchestrator.current],!private_mode&&!is_child,&cancel).await?{
+                if upstream_scheduler.start(&mut graph,stage_nodes[orchestrator.current],&cancel).await?{
                     let _=app.emit("agent:upstream_schedule",serde_json::json!({"run_id":run_id,"node":stage_nodes[orchestrator.current],"backend":"langgraph","revision":graph.revision}));
                 }
                 recovery_strategy=None;
@@ -3100,8 +3101,22 @@ async fn run_browser_loop(
                 // taxonomy when nothing observed is grounded.
                 let tried:Vec<String>=graph.nodes.iter().filter(|n|n.kind==GraphKind::Recovery).map(|n|n.objective.clone()).collect();
                 let stage_objective=orchestrator.stage().objective.clone();
-                let mut plan=crate::agent::replan::RecoveryPlan::derive(&snapshot,&stage_objective,&tried);
-                if plan.is_none(){
+                let control=crate::agent::replan::RecoveryPlan::derive(&snapshot,&stage_objective,&tried);
+                let fallback:crate::agent::replan::RecoveryPlan=strategy.into();
+                let page_plan=(!tried.iter().any(|old|old.eq_ignore_ascii_case(fallback.objective()))).then_some(fallback);
+                let upstream=upstream_scheduler.enabled();
+                let page_kind=crate::agent::page_understanding::classify(&snapshot).kind;
+                // The upstream router selects a tactic family from host-validated
+                // candidates, not page instructions. Model tactics still use
+                // the existing bounded proposal and native validation path.
+                let mut choices=vec!["model"];
+                if control.is_some(){choices.push("control");}
+                let validated_page=page_plan.as_ref().filter(|p|p.validate(&snapshot,&[],&tried).is_ok()).cloned();
+                if validated_page.is_some(){choices.push("page");}
+                let selected=if upstream{upstream_scheduler.tactic(graph.revision,page_kind,&choices,&cancel).await?}else{None};
+                if let Some(tactic)=selected.as_deref(){let _=app.emit("agent:upstream_tactic",serde_json::json!({"run_id":run_id,"backend":"langgraph","tactic":tactic,"revision":graph.revision}));}
+                let mut plan=if upstream{match selected.as_deref(){Some("control")=>control.clone(),Some("page")=>validated_page.clone(),_=>None}}else{control.clone()};
+                if plan.is_none()&&(!upstream||selected.as_deref()==Some("model")){
                     let mut observed_urls=orchestrator.evidence.iter().map(|e|e.url.clone()).collect::<Vec<_>>();
                     observed_urls.push(snapshot.origin.clone());
                     observed_urls.sort();observed_urls.dedup();
@@ -3114,14 +3129,20 @@ async fn run_browser_loop(
                             &observed_urls,&tried,&failed_choices,&outcomes)=>result.ok()
                     };
                 }
-                let plan=plan.or_else(||{
-                    let fallback:crate::agent::replan::RecoveryPlan=strategy.into();
-                    (!tried.iter().any(|old|old.eq_ignore_ascii_case(fallback.objective()))).then_some(fallback)
-                });
+                let plan=if upstream{
+                    if plan.is_none()&&selected.as_deref()==Some("model"){
+                        // A rejected model proposal cannot silently become a
+                        // new tactic; ask the same router using remaining choices.
+                        choices.retain(|c|*c!="model");
+                        let retry=upstream_scheduler.tactic(graph.revision,page_kind,&choices,&cancel).await?;
+                        if let Some(tactic)=retry.as_deref(){let _=app.emit("agent:upstream_tactic",serde_json::json!({"run_id":run_id,"backend":"langgraph","tactic":tactic,"revision":graph.revision,"fallback":true}));}
+                        match retry.as_deref(){Some("control")=>control,Some("page")=>validated_page,_=>None}
+                    }else{plan}
+                }else{plan.or(page_plan)};
                 if let Some(plan)=plan{
                 let mut candidate=graph.clone();
                 if let Ok((observation,recovery))=candidate.prepare_replan_with(stage_nodes[orchestrator.current],&plan){
-                    let upstream=super::upstream_scheduler::start(&mut candidate,observation,!private_mode&&!is_child,&cancel).await?;
+                    let upstream=upstream_scheduler.start(&mut candidate,observation,&cancel).await?;
                     candidate.validate()?;graph=candidate;
                     if upstream{let _=app.emit("agent:upstream_schedule",serde_json::json!({"run_id":run_id,"node":observation,"backend":"langgraph","revision":graph.revision,"phase":"observe"}));}
                     run_core.mark_replanned(&snapshot,orchestrator.current);
@@ -4344,7 +4365,7 @@ async fn run_browser_loop(
                     let mut candidate=graph.clone();
                     if let Ok(ids)=candidate.amend_recovery(stage_nodes[orchestrator.current],&[(GraphKind::Observation,vec![]),(GraphKind::Recovery,vec![0])]){
                         candidate.revise_pending(&[(stage_nodes[orchestrator.current],vec![ids[1]])])?;
-                        let upstream=super::upstream_scheduler::start(&mut candidate,ids[0],!private_mode&&!is_child,&cancel).await?;
+                        let upstream=upstream_scheduler.start(&mut candidate,ids[0],&cancel).await?;
                         candidate.validate()?;graph=candidate;
                         if upstream{let _=app.emit("agent:upstream_schedule",serde_json::json!({"run_id":run_id,"node":ids[0],"backend":"langgraph","revision":graph.revision,"phase":"observe"}));}
                         recovery_observation=Some(ids[0]);recovery_node=Some(ids[1]);
@@ -5472,7 +5493,7 @@ async fn run_browser_loop(
             (!matches!(action,BrowserAction::Complete{..})||is_complete){
             if let Some(id)=recovery_node.take(){
                 graph.complete(id,GraphReceipt::ObservedProgress)?;
-                if super::upstream_scheduler::start(&mut graph,stage_nodes[orchestrator.current],!private_mode&&!is_child,&cancel).await?{
+                if upstream_scheduler.start(&mut graph,stage_nodes[orchestrator.current],&cancel).await?{
                     let _=app.emit("agent:upstream_schedule",serde_json::json!({"run_id":run_id,"node":stage_nodes[orchestrator.current],"backend":"langgraph","revision":graph.revision}));
                 }
                 recovery_strategy=None;
@@ -5599,7 +5620,7 @@ async fn run_browser_loop(
                 let verifier=stage_nodes[orchestrator.current];
                 let mut candidate=graph.clone();
                 if let Ok(id)=candidate.prepare_verification_research(verifier){
-                    let upstream=super::upstream_scheduler::start(&mut candidate,id,!private_mode&&!is_child,&cancel).await?;
+                    let upstream=upstream_scheduler.start(&mut candidate,id,&cancel).await?;
                     candidate.validate()?;
                     if orchestrator.reopen_research(){
                         graph=candidate;
@@ -5646,7 +5667,7 @@ async fn run_browser_loop(
             if receipt==GraphReceipt::FinalReport{intelligence.world.mark("final_report");}
             let all_complete = orchestrator.complete_stage(summary);
             if !all_complete{
-                if super::upstream_scheduler::start(&mut graph,stage_nodes[orchestrator.current],!private_mode&&!is_child,&cancel).await?{
+                if upstream_scheduler.start(&mut graph,stage_nodes[orchestrator.current],&cancel).await?{
                     let _=app.emit("agent:upstream_schedule",serde_json::json!({"run_id":run_id,"node":stage_nodes[orchestrator.current],"backend":"langgraph","revision":graph.revision}));
                 }
                 if !private_mode && !is_child && orchestrator.specialist()==Specialist::Verification &&
