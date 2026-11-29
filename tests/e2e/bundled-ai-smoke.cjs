@@ -30,14 +30,17 @@ async function main(){
         assert(ready,'Native bridge missing');
         const config=await evalJs("window.__TAURI__.core.invoke('get_router_config')");
         assert(config.ollama_url.startsWith('http://127.0.0.1:')&&!config.ollama_url.endsWith(':11434'),'Private endpoint not selected');
-        assert(config.ollama_model==='qwen3.5:0.8b'&&config.supervisor_model==='lfm3:1.7b'&&config.vision_model==='lfm3-vl:2b','Unexpected role config');
+        const compact=config.ollama_model==='gemma3:1b'&&config.supervisor_model==='gemma3:1b'&&config.planner_model==='gemma3:1b'&&config.vision_model==='smolvlm2:500m';
+        const legacy=config.ollama_model==='qwen3.5:0.8b'&&config.supervisor_model==='lfm3:1.7b'&&config.vision_model==='lfm3-vl:2b';
+        assert(compact||legacy,'Unexpected bundled role config: '+JSON.stringify(config));
         assert(config.prefer_local_for_simple&&!config.lucia_cloud_only,'Local mode disabled');
         console.log('PASS: native app startup and role routing '+config.ollama_url);
         const models=await evalJs("window.__TAURI__.core.invoke('list_local_models')");
-        for(const model of ['qwen3.5:0.8b','lfm3:1.7b','lfm3-vl:2b'])assert(models.includes(model),'Missing '+model);
+        for(const model of (compact?['gemma3:1b','tev1:0.8b','smolvlm2:500m']:['qwen3.5:0.8b','lfm3:1.7b','lfm3-vl:2b']))assert(models.includes(model),'Missing '+model);
         console.log('PASS: native router discovered all three models');
+        if(process.argv.includes('--startup-only')) { console.log('SKIP: inference (startup-only acceptance)'); return; }
         const reply=await evalJs("window.__TAURI__.core.invoke('ask_main_tab_ai',{messages:[{role:'user',content:'Respond with exactly READY.'}],voiceMode:false})");
-        assert(reply.model==='qwen3.5:0.8b'&&/READY/i.test(reply.answer),'Unexpected native inference: '+JSON.stringify(reply));
+        assert(reply.model===(compact?'gemma3:1b':'qwen3.5:0.8b')&&/READY/i.test(reply.answer),'Unexpected native inference: '+JSON.stringify(reply));
         console.log('PASS: native app generated '+reply.answer);
         console.log('ENDPOINT='+config.ollama_url);
         try{await evalJs("window.__TAURI__.core.invoke('window_close')")}catch{}

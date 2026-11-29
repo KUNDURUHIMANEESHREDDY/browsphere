@@ -12,6 +12,7 @@ mod privacy;
 mod router;
 mod bundled_ai;
 mod site_permissions;
+mod tab_memory;
 mod storage;
 mod voice;
 mod voice_system_prompt;
@@ -22,6 +23,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tauri::webview::DownloadEvent;
 use tauri::{Emitter, LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl, WebviewWindowBuilder};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
@@ -96,6 +98,8 @@ pub struct TabManagerState {
     pub active_tab_id: Arc<Mutex<String>>,
     pub active_url: Arc<Mutex<String>>,
     pub tab_labels: Arc<Mutex<HashMap<String, String>>>,
+    // Last time each tab was hidden. A new hide invalidates any previous sleep timer.
+    pub hidden_since: Arc<Mutex<HashMap<String, Instant>>>,
     pub bounds: Arc<Mutex<TabBounds>>,
     pub dark_mode: Arc<AtomicBool>,
 }
@@ -106,6 +110,7 @@ impl TabManagerState {
             active_tab_id: Arc::new(Mutex::new("tab-1".to_string())),
             active_url: Arc::new(Mutex::new("browsphere://start".to_string())),
             tab_labels: Arc::new(Mutex::new(HashMap::new())),
+            hidden_since: Arc::new(Mutex::new(HashMap::new())),
             bounds: Arc::new(Mutex::new(TabBounds::default())),
             dark_mode: Arc::new(AtomicBool::new(false)),
         }
@@ -817,14 +822,41 @@ fn window_start_dragging(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-async fn hide_other_tab_webviews(app: &tauri::AppHandle, tabs: &TabManagerState, keep_label: &str) {
-    let labels: Vec<String> = tabs.tab_labels.lock().await.values().cloned().collect();
-    for lbl in labels {
-        if lbl != keep_label {
-            if let Some(wv) = app.get_webview(&lbl) {
-                let _ = wv.hide();
-            }
+async fn hide_other_tab_webviews(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+    keep_label: &str,
+) {
+    let tabs: Vec<(String, String)> = state.tabs.tab_labels.lock().await.iter()
+        .map(|(id, label)| (id.clone(), label.clone())).collect();
+    for (tab_id, label) in tabs {
+        if label == keep_label {
+            state.tabs.hidden_since.lock().await.remove(&tab_id);
+            continue;
         }
+        let Some(wv) = app.get_webview(&label) else { continue; };
+        let _ = wv.hide();
+        let hidden_at = Instant::now();
+        state.tabs.hidden_since.lock().await.insert(tab_id.clone(), hidden_at);
+        let state = state.clone();
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(tab_memory::IDLE_BEFORE_SUSPEND).await;
+            let hidden_since = state.tabs.hidden_since.lock().await.get(&tab_id).copied();
+            // Switching back and away resets the timer; an old timer must not
+            // suspend a newly active tab or one used for a live Lucia run.
+            if hidden_since != Some(hidden_at) { return; }
+            let is_active = *state.tabs.active_tab_id.lock().await == tab_id;
+            let agent_uses_tab = state.active_agent_target.lock().await.as_ref()
+                .is_some_and(|target| target.tab_id == tab_id && !target.cancel.is_cancelled());
+            if !tab_memory::should_suspend(hidden_since, Instant::now(), is_active, agent_uses_tab) {
+                return;
+            }
+            if state.tabs.tab_labels.lock().await.get(&tab_id) != Some(&label) { return; }
+            if let Some(wv) = app.get_webview(&label) {
+                let _ = tab_memory::suspend_hidden(&wv);
+            }
+        });
     }
 }
 
@@ -1029,10 +1061,11 @@ async fn open_or_navigate_tab_inner(
     }
 
     if activate {
-        hide_other_tab_webviews(&app, &state.tabs, &label).await;
+        hide_other_tab_webviews(&app, state.inner(), &label).await;
     }
 
     if let Some(existing) = app.get_webview(&label) {
+        let _ = tab_memory::resume(&existing);
         state.perception.invalidate(&label);
         existing.navigate(parsed)
             .map_err(|e| format!("Could not navigate website: {e}"))?;
@@ -1269,7 +1302,7 @@ async fn switch_tab_webview(
     };
 
     let target_label = TabManagerState::sanitize_label(&tab_id);
-    hide_other_tab_webviews(&app, &state.tabs, &target_label).await;
+    hide_other_tab_webviews(&app, state.inner(), &target_label).await;
 
     let child = app.get_webview(&target_label);
     // The chrome can show New Tab while a previous website is cached underneath.
@@ -1281,6 +1314,7 @@ async fn switch_tab_webview(
     *state.tabs.active_url.lock().await = current_url.unwrap_or_else(|| "browsphere://start".into());
     if let Some(tab_wv) = child {
         if is_external && !effective_bounds.hidden {
+            let _ = tab_memory::resume(&tab_wv);
             apply_webview_geometry(&tab_wv, &effective_bounds);
         } else {
             let _ = tab_wv.hide();
@@ -1347,6 +1381,7 @@ async fn close_tab_webview(
     if let Some(wv) = app.get_webview(&label) {
         let _ = wv.close();
     }
+    state.tabs.hidden_since.lock().await.remove(&tab_id);
     // Do not retain a closed tab's page text or private session observations.
     state.perception.forget(&label);
     Ok(())
@@ -1361,6 +1396,7 @@ async fn sync_tab_bounds(
     *state.tabs.bounds.lock().await = bounds.clone();
     let label = state.tabs.active_webview_label().await;
     if let Some(tab_wv) = app.get_webview(&label) {
+        if !bounds.hidden { let _ = tab_memory::resume(&tab_wv); }
         apply_webview_geometry(&tab_wv, &bounds);
     }
     Ok(())
@@ -2204,6 +2240,26 @@ async fn list_local_models(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec
 }
 
 #[tauri::command]
+async fn inspect_local_model_capabilities(
+    state: tauri::State<'_, Arc<AppState>>,
+    model: String,
+) -> Result<router::capability_registry::ModelCapabilities, String> {
+    // The empty-ID check is local and deterministic: CI can verify that
+    // the native command is registered without depending on Ollama service.
+    if model.trim().is_empty() {
+        return Err("Select a currently installed local model before checking capabilities".into());
+    }
+    // Never probe or download an arbitrary page-supplied model identifier.
+    // Only currently installed local tags are eligible for inspection.
+    let router = state.router.lock().await.clone();
+    let installed = router.list_local_models().await.map_err(|e| e.to_string())?;
+    if !installed.iter().any(|id| id == &model) {
+        return Err("Select a currently installed local model before checking capabilities".into());
+    }
+    router.local_model_capabilities(&model).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn get_history(
     state: tauri::State<'_, Arc<AppState>>,
     limit: Option<usize>,
@@ -2311,8 +2367,22 @@ async fn set_agent_paused(
 }
 
 #[tauri::command]
-async fn cancel_agent_run(state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
+async fn cancel_agent_run(app: tauri::AppHandle, state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
+    let target = {
+        let guard = state.active_agent_target.lock().await;
+        guard.as_ref().map(|run| (run.run_id, run.private_mode))
+    };
     if let Some(token) = state.active_cancel.lock().await.take() {
+        if let Some((run_id, private_mode)) = target {
+            if !private_mode {
+                diagnostics::record("agent", "run_cancel_requested", serde_json::json!({
+                    "run_id": run_id.to_string(), "source": "explicit_ui_command"
+                }));
+                let _ = app.emit("agent:run_cancel_requested", serde_json::json!({
+                    "run_id": run_id, "source": "explicit_ui_command"
+                }));
+            }
+        }
         token.cancel();
     }
     Ok(())
@@ -2674,7 +2744,21 @@ async fn start_agent_run(
         db.create_agent_run(&run_id.to_string(), &goal)
             .map_err(|e| e.to_string())?;
     }
+    let superseded = {
+        let target = state.active_agent_target.lock().await;
+        target.as_ref().map(|old| (old.run_id, old.private_mode))
+    };
     if let Some(prev) = state.active_cancel.lock().await.take() {
+        if let Some((old_run, was_private)) = superseded {
+            if !was_private {
+                diagnostics::record("agent", "run_cancel_requested", serde_json::json!({
+                    "run_id": old_run.to_string(), "source": "new_run_superseded"
+                }));
+                let _ = app.emit("agent:run_cancel_requested", serde_json::json!({
+                    "run_id": old_run, "source": "new_run_superseded"
+                }));
+            }
+        }
         prev.cancel();
     }
 
@@ -3012,7 +3096,11 @@ fn main() {
             let private_ai = tauri::async_runtime::block_on(bundled_ai::BundledAi::launch(&resource_root))?;
             if let Some(ref service) = private_ai {
                 tauri::async_runtime::block_on(async {
-                    state_for_sched.router.lock().await.enable_bundled(service.endpoint.clone());
+                    let mut router = state_for_sched.router.lock().await;
+                    match service.profile {
+                        bundled_ai::BundledProfile::Legacy => router.enable_bundled(service.endpoint.clone()),
+                        bundled_ai::BundledProfile::Compact => router.enable_bundled_compact(service.endpoint.clone()),
+                    }
                 });
                 tracing::info!("Bundled local AI is ready");
             }
@@ -3136,6 +3224,7 @@ fn main() {
             fetch_cloud_models,
             remove_model_api_key,
             list_local_models,
+            inspect_local_model_capabilities,
             get_history,
             clear_history,
             list_memories,

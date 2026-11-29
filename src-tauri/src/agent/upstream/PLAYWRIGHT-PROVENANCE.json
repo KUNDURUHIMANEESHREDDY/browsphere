@@ -1,0 +1,26 @@
+{
+  "version": "1.65.1",
+  "source": "https://github.com/microsoft/playwright",
+  "package": "playwright-core (Python driver distribution)",
+  "bundleSha256": "874451b4e7acf90cda4330be42db2259c9e5036c22150f18016f04768434234c",
+  "modules": [
+    {
+      "name": "// packages/isomorphic/stringUtils.ts",
+      "sha256": "9e715792db58d96246c1bdd95f965a110ca1c53590004f08ae5f08f085897893"
+    },
+    {
+      "name": "// packages/isomorphic/cssTokenizer.ts",
+      "sha256": "32a98455caf9469ca56f063e3daa70e0c0818311decfaca5024c8fb9d67fddb8"
+    },
+    {
+      "name": "// packages/injected/src/domUtils.ts",
+      "sha256": "10dbe8a4b5bba1ba00f0671acad5c1da092a0f64ff8d6fff8ab0e87e7d08d3e9"
+    },
+    {
+      "name": "// packages/injected/src/roleUtils.ts",
+      "sha256": "bc12bfe0f0fd2647c71ec5fcea8dc5acac3c81c1a8f3f5175571fd03b54dd4ad"
+    }
+  ],
+  "vendoredSha256": "32e409c2095fc93b5bfae5f3f9f7e9f219fc77539326089d5d3fa1fa24b22e4d",
+  "scope": "Read-only link role/name computation; native DOM and policy remain authoritative"
+}

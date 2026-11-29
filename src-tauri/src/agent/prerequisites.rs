@@ -58,6 +58,45 @@ pub fn filter_constraints(goal:&str)->Option<Vec<(String,String)>>{
     }
     (finished&& !out.is_empty()).then_some(out)
 }
+/// Compile only unambiguous field/value pairs explicitly quoted by the user.
+/// The grammar is intentionally conservative: a model-generated plan or page
+/// text cannot add a requested selection or authorize any browser action.
+/// Unlike `filter_constraints`, this is evidence grounding, not an automatic
+/// form-filling path; the model must still choose every actual browser action.
+pub fn quoted_select_pairs(goal:&str)->Option<Vec<(String,String)>> {
+    let lower=normalized(goal);
+    if !lower.contains("set ") || !["filter","dropdown","selector"]
+        .iter().any(|word|lower.contains(word)) {return None;}
+    let chunks=goal.split('"').collect::<Vec<_>>();
+    if chunks.len()<9 || (chunks.len()-1)%4!=0 {return None;}
+    let mut pairs=Vec::<(String,String)>::new();
+    for section in chunks[1..].chunks_exact(4) {
+        let field=section[0].trim();
+        let connector=normalized(section[1]);
+        let value=section[2].trim();
+        if !["to","dropdown to","option to"].contains(&connector.as_str()) {return None;}
+        let valid=|s:&str| !s.is_empty() && s.chars().count()<=80 &&
+            s.chars().all(|c|c.is_alphanumeric()||matches!(c,' '|'-'|'_'|'/'));
+        if !valid(field)||!valid(value)||pairs.iter().any(|(f,_)|normalized(f)==normalized(field)){
+            return None;
+        }
+        pairs.push((field.to_owned(),value.to_owned()));
+        if pairs.len()>6{return None;}
+    }
+    (pairs.len()>=2).then_some(pairs)
+}
+
+/// Exact public select readback: the presence of an option in the DOM is not
+/// proof that it is selected. An absent, ambiguous or sensitive select fails.
+pub fn quoted_selects_verified(goal:&str,page:&DomSnapshot)->Option<bool>{
+    let pairs=quoted_select_pairs(goal)?;
+    Some(!page.text_excerpt.starts_with("Active dialog:") &&
+        !super::deliberation::error_page(page) &&
+        pairs.iter().all(|(field,value)|
+            super::browser_skills::form::public_select(page,field)
+                .is_some_and(|n|super::browser_skills::form::selected(n,value))))
+}
+
 fn filter_field<'a>(page:&'a DomSnapshot,field:&str)->Option<&'a DomNodeSummary>{
     super::browser_skills::form::public_select(page,field)
 }
@@ -411,6 +450,32 @@ mod tests {
         assert!(filter_constraints("Filter results only. Set \"Payment\" to \"Approve\". Report the selected filters.").is_none());
         assert!(filter_constraints("Filter results only. Set \"Category\" to \"Books\". Report the selected filters. Submit").is_none());
     }
+    #[test]
+    fn model_driven_quoted_dropdown_goal_requires_selected_native_values(){
+        let goal="On this page, set \"Category\" to \"Books\", \"Format\" to \"Text\", and \"Language\" to \"English\" using the visible filter dropdowns. Report the selected filters without submitting anything.";
+        let pairs=quoted_select_pairs(goal).expect("exact quoted original-goal labels");
+        assert_eq!(pairs,vec![("Category".into(),"Books".into()),
+            ("Format".into(),"Text".into()),("Language".into(),"English".into())]);
+        assert!(filter_constraints(goal).is_none(),"model path must not be replaced by native shortcut");
+        let mut a=node("a","select","combobox","Category",Some("selected_option:All"));
+        a.options=vec!["All".into(),"Books".into()];
+        let mut b=node("b","select","combobox","Format",Some("selected_option:PDF"));
+        b.options=vec!["PDF".into(),"Text".into()];
+        let mut c=node("c","select","combobox","Language",Some("selected_option:Any"));
+        c.options=vec!["Any".into(),"English".into()];
+        let mut page=page("Public catalog filters",vec![a,b,c]);
+        assert_eq!(quoted_selects_verified(goal,&page),Some(false));
+        page.interactive_nodes[0].search_state=Some("selected_option:Books".into());
+        page.interactive_nodes[1].search_state=Some("selected_option:Text".into());
+        assert_eq!(quoted_selects_verified(goal,&page),Some(false));
+        page.interactive_nodes[2].search_state=Some("selected_option:English".into());
+        assert_eq!(quoted_selects_verified(goal,&page),Some(true));
+        page.interactive_nodes[1].is_sensitive=true;
+        assert_eq!(quoted_selects_verified(goal,&page),Some(false));
+        assert!(quoted_select_pairs("Set a filter to any value the website suggests").is_none());
+        assert!(quoted_select_pairs("Set \"Category\" to \"Books\" and \"Category\" to \"Maps\" in filter selectors").is_none());
+    }
+
     #[test]
     fn named_link_is_unique_same_origin_and_exact(){
         let goal="Click the Tutorial link. Then report the page title.";

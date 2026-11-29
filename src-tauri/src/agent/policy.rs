@@ -173,6 +173,9 @@ pub fn requested_navigation_url(goal: &str) -> Option<Url> {
         .or_else(|| value.strip_suffix(" in a new tab")).unwrap_or(value);
     let value = value.strip_suffix(" website").or_else(|| value.strip_suffix(" site"))
         .unwrap_or(value).trim();
+    // A compound request is not navigation-only. URL parsers may percent-encode
+    // whitespace and silently absorb the rest of an instruction into a path.
+    if value.split_whitespace().count()!=1 {return None;}
     let url = match value {
         "youtube" | "youtube.com" | "www.youtube.com" => "https://www.youtube.com/".to_string(),
         "google" => "https://www.google.com/".to_string(),
@@ -199,6 +202,59 @@ pub fn requested_navigation_url(goal: &str) -> Option<Url> {
         || host.parse::<std::net::IpAddr>().is_ok()
     { return None; }
     Some(parsed)
+}
+
+/// For a compound *read-only* objective, enter the exact public URL supplied
+/// by the user, without treating arrival there as completion of the task.
+/// This is not permission to invent destinations or to perform site actions.
+pub fn requested_compound_page_entry_url(goal: &str) -> Option<Url> {
+    if !super::deliberation::read_only(goal) || requested_navigation_url(goal).is_some()
+        || goal.len() > 1300 || goal.chars().any(char::is_control)
+    { return None; }
+    let lower=goal.trim().to_ascii_lowercase();
+    let prefix=["visit ","open ","go to ","navigate to "]
+        .into_iter().find(|p|lower.starts_with(p))?;
+    let remainder=goal.trim().get(prefix.len()..)?;
+    let (token,rest)=remainder.split_once(char::is_whitespace)?;
+    if !rest.trim_start().to_ascii_lowercase().starts_with("and ")
+        && !rest.trim_start().starts_with(',') { return None; }
+    let token=token.trim_end_matches(['.',',',';',')',']']);
+    if !token.starts_with("https://") || goal.matches("https://").count()!=1
+        || goal.contains("http://") { return None; }
+    let url=Url::parse(token).ok()?;
+    let host=url.host_str()?;
+    if url.scheme()!="https" || !url.username().is_empty()
+        || url.password().is_some() || url.port().is_some()
+        || url.query().is_some() || url.fragment().is_some()
+        || !host.contains('.') || host=="localhost" || host.ends_with(".local")
+        || host.parse::<std::net::IpAddr>().is_ok()
+    { return None; }
+    Some(url)
+}
+
+/// A user-authored, named link following a trusted entry URL is a separate
+/// browser objective. Entry-page text cannot prove the link was followed.
+/// Return only an ASCII label explicitly present in the user's own request;
+/// webpage text must never create or modify this authorization.
+pub fn requested_observed_link_followup(goal:&str)->Option<String>{
+    requested_compound_page_entry_url(goal)?;
+    let lower=goal.to_ascii_lowercase();
+    for marker in [" and follow the site "," then follow the site ",
+        " and follow the "," then follow the "," and click the ",
+        " then click the "," and follow "," then follow ",
+        " and click "," then click "] {
+        let Some(index)=lower.find(marker)else{continue;};
+        let remainder=goal.get(index+marker.len()..)?;
+        let end=remainder.to_ascii_lowercase().find(" link")?;
+        let label=remainder.get(..end)?.trim();
+        if !(3..=64).contains(&label.len()) ||
+            label.split_whitespace().count()>7 ||
+            !label.chars().all(|c|c.is_ascii_alphanumeric()||c==' '||c=='-') {
+            return None;
+        }
+        return Some(label.to_string());
+    }
+    None
 }
 
 /// Unlike requested_navigation_url, this only authorizes entering a site
@@ -346,6 +402,59 @@ fn compact_public_outing_query(goal:&str)->Option<String>{
         return None;
     }
     Some(format!("family friendly attractions {city} opening hours ticket prices"))
+}
+
+/// Propose, but never execute, one public discovery route for a later
+/// source-specific Browser stage. Only terms present in the original trusted
+/// user request may enter the query; neither model-invented stage text nor
+/// untrusted webpage text can add query terms or permissions.
+pub fn next_source_public_search(
+    goal:&str, stage_objective:&str,
+    previous:&super::orchestrator::SourceEvidence,
+)->Option<Url>{
+    if !super::deliberation::read_only(goal)
+        || super::skills::TaskSpec::compile(goal).is_some()
+        || super::prerequisites::route_values(goal).is_some()
+        || !goal.to_ascii_lowercase().contains("compare") {return None;}
+    let previous_url=Url::parse(&previous.url).ok()?;
+    if previous_url.scheme()!="https" || previous_url.host_str().is_none()
+        || previous.excerpt.trim().chars().count()<80{return None;}
+    let focus=super::semantic_core::stage_focus(goal,stage_objective);
+    let source_identity=super::semantic_core::objective_words(&format!(
+        "{} {} {}",previous.title,previous_url.path(),previous.excerpt));
+    // Generic words like 'array' or 'map' can appear in the first source's
+    // navigation chrome. Require strong stage identity overlap to classify
+    // this as the same topic; do not block a different named source on two
+    // incidental token matches.
+    let reused=focus.intersection(&source_identity).count();
+    if focus.len()>=2 && reused>=2 && reused*3>=focus.len()*2{return None;}
+    let mut terms=focus.into_iter().filter(|term|{
+        (3..=18).contains(&term.len()) && term.bytes().all(|b|b.is_ascii_alphabetic())
+    }).collect::<Vec<_>>();
+    terms.sort();terms.dedup();
+    if !(2..=7).contains(&terms.len()) {return None;}
+    let mut search=Url::parse("https://www.bing.com/search").ok()?;
+    search.query_pairs_mut().append_pair("q",&terms.join(" "));
+    Some(search)
+}
+
+/// Permit only the one exact model-selected, user-derived public discovery
+/// URL. Cross-origin redirects, different queries and disallowed domains
+/// retain the ordinary browser approval/policy decision.
+pub fn evaluate_selected_source_search(
+    goal:&str,stage:&str,previous:&super::orchestrator::SourceEvidence,
+    origin:&str,action:&BrowserAction,allowed_domains:&[String]
+)->(RiskLevel,PolicyDecision){
+    let base=evaluate_user_navigation_policy(origin,action,allowed_domains,goal);
+    let (BrowserAction::Navigate{url},PolicyDecision::RequireApproval{ref reason})=(action,&base.1)
+        else{return base};
+    if !reason.starts_with("Cross-origin navigation to "){return base;}
+    let Some(expected)=next_source_public_search(goal,stage,previous)else{return base;};
+    let Ok(actual)=Url::parse(url)else{return base;};
+    if actual==expected && actual.host_str().is_some_and(|host|
+        host_matches_allowlist(host,allowed_domains)) {
+        (RiskLevel::Low,PolicyDecision::Allow)
+    }else{base}
 }
 
 pub fn public_research_bootstrap(goal: &str, origin: &str) -> Option<Url> {
@@ -592,6 +701,7 @@ pub fn evaluate_user_navigation_policy(
     }
     let user_explicitly_named_destination = requested_navigation_url(goal)
         .is_some_and(|expected| actual == expected)
+        || requested_compound_page_entry_url(goal).is_some_and(|expected|actual==expected)
         || crate::agent::deliberation::explicit_research_sources(goal).iter().any(|expected| &actual==expected)
         || crate::agent::catalog_research::entry_allowed(goal,url)
         || crate::agent::catalog_research::discovery_navigation_allowed(goal,active_origin,url);
@@ -873,6 +983,28 @@ mod tests {
         assert!(matches!(decision, PolicyDecision::RequireApproval { .. }));
     }
 
+    #[test]
+    fn compound_read_only_url_preserves_exact_path_and_requires_fact_verification() {
+        let goal="Visit https://web.dev/learn/accessibility and report one specific recommendation from the official Learn Accessibility guide, citing a supporting passage from that exact website.";
+        assert!(requested_navigation_url(goal).is_none(),"Compound research must not be treated as navigation-only");
+        let exact=requested_compound_page_entry_url(goal).expect("Explicit read-only source must be retained");
+        assert_eq!(exact.as_str(),"https://web.dev/learn/accessibility");
+        let action=BrowserAction::Navigate{url:exact.to_string()};
+        assert!(matches!(evaluate_user_navigation_policy("browsphere://start",&action,&[],goal).1,PolicyDecision::Allow));
+        assert!(!matches!(evaluate_user_navigation_policy("browsphere://start",&BrowserAction::Navigate{url:"https://web.dev/".into()},&[],goal).1,PolicyDecision::Allow));
+        assert!(requested_compound_page_entry_url("Visit https://web.dev/learn/accessibility and submit a form").is_none());
+        assert!(requested_compound_page_entry_url("Visit https://localhost/admin and report results").is_none());
+    }
+
+    #[test]
+    fn link_followup_requires_the_named_observed_click_not_homepage_handoff(){
+        let follow="Visit https://www.a11yproject.com/ and follow the site Checklist link to its checklist page, then report one recommendation about descriptive link text citing an exact passage from the checklist.";
+        assert_eq!(requested_observed_link_followup(follow).as_deref(),Some("Checklist"));
+        let click="Visit https://docs.example.org/ and click the Tutorial link, then report one recommendation.";
+        assert_eq!(requested_observed_link_followup(click).as_deref(),Some("Tutorial"));
+        assert!(requested_observed_link_followup("Visit https://web.dev/learn/accessibility and report one specific recommendation from that guide.").is_none());
+        assert!(requested_observed_link_followup("Visit https://docs.example.org/ and click the Checkout link then pay for a plan").is_none());
+    }
     #[test]
     fn explicit_navigation_skips_only_matching_cross_site_approval() {
         let navigate = |url: &str| BrowserAction::Navigate { url: url.into() };
@@ -1334,5 +1466,49 @@ mod public_outing_discovery_tests {
         assert!(matches!(evaluate_user_navigation_policy("browsphere://start",&BrowserAction::Navigate{url:url.to_string()},&[],goal).1,PolicyDecision::Allow));
         assert!(public_research_bootstrap("Plan a Sunday outing in Bengaluru and buy four tickets","browsphere://start").is_none());
         assert!(compact_public_outing_query("Plan an outing in https://example.com with hours and ticket prices").is_none());
+    }
+}
+
+#[cfg(test)]
+mod next_source_public_search_regression {
+    use super::*;
+    const GOAL:&str="Starting from the official Python documentation homepage, find the relevant Python list comprehensions reference and the official MDN JavaScript Array.map reference. Compare what each produces and cite exact supporting excerpts from both pages.";
+    fn python()->super::super::orchestrator::SourceEvidence{
+        super::super::orchestrator::SourceEvidence{
+            url:"https://docs.python.org/3/tutorial/datastructures.html".into(),
+            title:"Data Structures - Python documentation".into(),
+            excerpt:"List comprehensions produce new lists with an expression, iteration and optional conditions. ".repeat(3)
+        }
+    }
+    #[test]
+    fn distinct_stage_search_is_bounded_to_original_goal_and_prior_native_source(){
+        let p=python();
+        let mdn="Open the official MDN JavaScript Array.map reference page";
+        let candidate=next_source_public_search(GOAL,mdn,&p).expect("discover next requested source");
+        assert_eq!(candidate.scheme(),"https");
+        assert_eq!(candidate.host_str(),Some("www.bing.com"));
+        assert_eq!(candidate.path(),"/search");
+        let q=candidate.query_pairs().find(|(key,_)|key=="q").unwrap().1;
+        assert!(q.contains("mdn")&&q.contains("javascript")&&q.contains("map"));
+        assert!(!q.contains("python"));
+        assert!(next_source_public_search(GOAL,"Extract Python list comprehensions",&p).is_none());
+        assert!(next_source_public_search(GOAL,"Open unrequested bank credentials",&p).is_none());
+        let mut forged=p.clone();forged.url="https://untrusted.example/".into();
+        forged.excerpt.clear();
+        assert!(next_source_public_search(GOAL,mdn,&forged).is_none());
+    }
+    #[test]
+    fn next_source_public_search_policy_does_not_approve_wrong_url_or_forbidden_domain(){
+        let p=python();let stage="Open the official MDN JavaScript Array.map reference page";
+        let exact=next_source_public_search(GOAL,stage,&p).unwrap();
+        let proposal=|url:String|BrowserAction::Navigate{url};
+        let allowed=evaluate_selected_source_search(GOAL,stage,&p,&p.url,
+            &proposal(exact.to_string()),&[]);
+        assert!(matches!(allowed.1,PolicyDecision::Allow));
+        let mut modified=exact.clone();modified.query_pairs_mut().append_pair("q","account password");
+        assert!(!matches!(evaluate_selected_source_search(GOAL,stage,&p,&p.url,
+            &proposal(modified.to_string()),&[]).1,PolicyDecision::Allow));
+        assert!(!matches!(evaluate_selected_source_search(GOAL,stage,&p,&p.url,
+            &proposal(exact.to_string()),&["docs.python.org".into()]).1,PolicyDecision::Allow));
     }
 }

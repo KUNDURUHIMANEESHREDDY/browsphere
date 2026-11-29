@@ -14,7 +14,7 @@ EDGE = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "M
 def main():
     raw = SOURCE.read_text(encoding="utf-8")
     template = re.search(r'r#"\(function\(\) \{\{(.*?)\}\}\)\(\);"#', raw, re.S).group(0)[3:-2]
-    js = template.replace("{request_id}", "test-observer").replace("{max_nodes}", "120").replace("{max_text_chars}", "2400").replace("{{", "{").replace("}}", "}")
+    js = template.replace("{request_id}", "test-observer").replace("{max_nodes}", "120").replace("{max_text_chars}", "2400").replace("{{", "{").replace("}}", "}").replace("{playwright_accessibility}", (ROOT / "src-tauri/src/agent/upstream/playwright_link_semantics.js").read_text(encoding="utf-8"))
     document = """<!doctype html><html><head><title>Interaction fixture</title></head><body>
     <main><label>From station <input role="combobox" aria-label="From station"></label>
     <label>Journey date <input readonly aria-label="Journey date" value="24/11/2026"></label>

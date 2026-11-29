@@ -2,6 +2,11 @@ param([switch]$SkipAppBuild)
 $ErrorActionPreference = 'Stop'
 $repo = $PSScriptRoot
 $payload = Join-Path $repo 'src-tauri\bundled-ai'
+# Tev1's upstream fine-tuned weights do not yet have a finalized redistribution
+# license. Keep local experimental downloads isolated from public releases.
+if (Test-Path (Join-Path $payload 'models\manifests\registry.ollama.ai\library\tev1\0.8b')) {
+    throw 'Tev1 weights redistribution license is unresolved: public offline package blocked until explicit licensing is verified.'
+}
 $dest = Join-Path $repo 'dist\Browsphere-Offline'
 if (-not (Test-Path (Join-Path $payload 'runtime\ollama.exe'))) { throw 'Run prepare-bundled-runtime.ps1 first' }
 if (-not (Test-Path (Join-Path $payload 'models\LFM3-VL-LICENSE.txt'))) { throw 'Run prepare-bundled-model.ps1 first' }
@@ -32,6 +37,7 @@ $hooks.Add('!macroend')
 $hooks.Add('!macro NSIS_HOOK_PREUNINSTALL')
 foreach ($file in $relative) { $hooks.Add('  Delete "$INSTDIR\bundled-ai\'+$file+'"') }
 $dirs = @($relative | ForEach-Object { $p=Split-Path $_ -Parent; while($p) { $p; $p=Split-Path $p -Parent } } | Sort-Object -Unique | Sort-Object Length -Descending)
+$hooks.Add('  RMDir "$INSTDIR\bundled-ai\models\manifests-v2"')
 foreach ($dir in $dirs) { $hooks.Add('  RMDir "$INSTDIR\bundled-ai\'+$dir+'"') }
 $hooks.Add('  RMDir "$INSTDIR\bundled-ai"')
 $hooks.Add('!macroend')
@@ -61,4 +67,31 @@ foreach ($file in $relative) {
     Copy-Item -LiteralPath $source -Destination $target -Force
     if ((Get-FileHash $source).Hash -ne (Get-FileHash $target).Hash) { throw "Payload copy failed: $file" }
 }
+# The distribution may contain a previous build's SHA256SUMS.txt.
+# Rebuild the manifest from the freshly copied setup and every bundled file.
+$distributionFiles = @(
+    Get-Item -LiteralPath (Join-Path $dest 'Browsphere-Offline-setup.exe')
+) + @(Get-ChildItem -LiteralPath $destPayload -Recurse -File | Sort-Object FullName)
+$manifestLines = foreach ($item in $distributionFiles) {
+    $relativePath = $item.FullName.Substring($dest.Length + 1).Replace('\', '/')
+    '{0}  {1}' -f (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $relativePath
+}
+$manifestPath = Join-Path $dest 'SHA256SUMS.txt'
+$manifestTemp = Join-Path $dest 'SHA256SUMS.txt.tmp'
+[System.IO.File]::WriteAllLines($manifestTemp, [string[]]$manifestLines, [System.Text.UTF8Encoding]::new($false))
+Move-Item -LiteralPath $manifestTemp -Destination $manifestPath -Force
+# Fail the build if checksums are missing, stale, or do not round-trip.
+$verified = 0
+foreach ($entry in (Get-Content -LiteralPath $manifestPath -Encoding UTF8)) {
+    if ($entry -notmatch '^([0-9a-f]{64})  (.+)$') { throw 'Malformed offline distribution checksum manifest' }
+    $expectedHash, $relativePath = $Matches[1], $Matches[2]
+    $filePath = Join-Path $dest $relativePath.Replace('/', '\')
+    if (-not (Test-Path -LiteralPath $filePath -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedHash) {
+        throw "Offline distribution checksum mismatch: $relativePath"
+    }
+    $verified++
+}
+if ($verified -ne $distributionFiles.Count) { throw 'Incomplete offline distribution checksum manifest' }
+Write-Output "Verified SHA256SUMS.txt for $verified distribution files."
 Write-Output "Offline distribution created at $dest. Keep bundled-ai beside setup.exe."

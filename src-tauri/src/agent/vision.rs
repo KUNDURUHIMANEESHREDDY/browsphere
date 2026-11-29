@@ -52,6 +52,15 @@ pub async fn infer(config:&RouterConfig,image:&str,goal:&str,candidates:&[Candid
         return Err("Local vision disabled".into());
     }
     if image.is_empty()||image.len()>12_000_000{return Err("Screenshot outside size limit".into());}
+    // Provider metadata, not model-name heuristics, determines whether a
+    // configured model explicitly lacks vision. Undisclosed metadata stays
+    // unknown and the ordinary native inference/error gates still apply.
+    if let Ok(profile)=crate::router::capability_registry::CapabilityRegistry::shared()
+        .discover_ollama(&config.ollama_url,&config.vision_model).await {
+        if profile.vision==Some(false) {
+            return Err("Configured local model does not advertise vision input".into());
+        }
+    }
     let lease=crate::router::inference_scheduler::acquire().await.map_err(|_|"Local inference resource queue unavailable")?;
     let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(35)).build().map_err(|_|"Visual inference client unavailable")?;
@@ -218,18 +227,28 @@ mod tests{
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr=listener.local_addr().unwrap();
     let server=tokio::spawn(async move{
-        for i in 0..2{
+        // Capability discovery is a separate metadata request before the two
+        // actual inference attempts. Exercise all three and keep the retry
+        // budget measured in inference calls, not HTTP connections.
+        for i in 0..3{
             let(mut socket,_)=listener.accept().await.unwrap();
             let mut bytes=Vec::new();let mut buf=[0u8;4096];
             let end=loop{let n=socket.read(&mut buf).await.unwrap();assert!(n>0);bytes.extend_from_slice(&buf[..n]);if let Some(i)=bytes.windows(4).position(|x|x==b"\r\n\r\n"){break i+4;}};
-            let headers=String::from_utf8_lossy(&bytes[..end]);
+            let headers=String::from_utf8_lossy(&bytes[..end]).into_owned();
             let len=headers.lines().find_map(|l|l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v|v.trim().parse::<usize>().ok())).unwrap();
             while bytes.len()<end+len{let n=socket.read(&mut buf).await.unwrap();assert!(n>0);bytes.extend_from_slice(&buf[..n]);}
             let r:serde_json::Value=serde_json::from_slice(&bytes[end..end+len]).unwrap();
-            assert_eq!(r["format"]["properties"]["controls"]["maxItems"],if i==0{3}else{1});
-            let content=if i==0{serde_json::json!({"page_kind":"documentation","layout":"document","blocker":"none","controls":[],"visible_text":["x"]})}
-                else{serde_json::json!({"page_kind":"documentation","layout":"document","blocker":"none","controls":[{"index":0,"label":"Field Guide","point":{"x":240,"y":130}}],"visible_text":[]})};
-            let response=serde_json::json!({"message":{"content":content.to_string()}}).to_string();
+            let response=if i==0 {
+                assert!(headers.starts_with("POST /api/show HTTP/1.1"));
+                assert_eq!(r["model"],"fixture-vision");
+                serde_json::json!({"capabilities":["completion","vision"]}).to_string()
+            } else {
+                assert!(headers.starts_with("POST /api/chat HTTP/1.1"));
+                assert_eq!(r["format"]["properties"]["controls"]["maxItems"],if i==1{3}else{1});
+                let content=if i==1{serde_json::json!({"page_kind":"documentation","layout":"document","blocker":"none","controls":[],"visible_text":["x"]})}
+                    else{serde_json::json!({"page_kind":"documentation","layout":"document","blocker":"none","controls":[{"index":0,"label":"Field Guide","point":{"x":240,"y":130}}],"visible_text":[]})};
+                serde_json::json!({"message":{"content":content.to_string()}}).to_string()
+            };
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",response.len(),response).as_bytes()).await.unwrap();
         }
     });

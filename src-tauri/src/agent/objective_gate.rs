@@ -151,6 +151,7 @@ fn relevant_navigation(goal:&str,page:&DomSnapshot,url:&str)->bool{
     if super::requirements::repository_fact_link(goal,page,url){return true;}
     if super::skills::TaskSpec::compile(goal).is_some_and(|spec|page.interactive_nodes.iter().any(|n|n.href.as_deref()==Some(url)&&spec.link_score_on(page,n)>0)){return true;}
     if super::policy::requested_search_entry_url(goal).is_some_and(|u|u.as_str()==url){return true;}
+    if super::action_intelligence::observed_bing_result_matches(goal,page,url){return true;}
     page.interactive_nodes.iter().any(|n|!n.is_sensitive&&!n.is_submit&&
         (n.href.as_deref()==Some(url) ||
          (super::course_comparison::count(goal).is_some() &&
@@ -158,73 +159,27 @@ fn relevant_navigation(goal:&str,page:&DomSnapshot,url:&str)->bool{
              super::action_intelligence::observed_search_destination(&page.origin,href))
                .as_deref()==Some(url)))&&
         (super::semantic_core::relevance(goal,&format!("{} {}",n.label,url::Url::parse(url).map(|u|u.path().replace(['-','_','/']," ")).unwrap_or_default()))>0||
-            docs_waypoint(goal,&n.label,url)||phrase(&n.label,"search")))
+            docs_waypoint(goal,&n.label,url)||phrase(&n.label,"search")||
+            (url::Url::parse(url).ok().zip(url::Url::parse(&page.origin).ok()).is_some_and(|(a,b)|a.scheme()=="https"&&a.origin()==b.origin())
+              &&super::semantic_core::result_context(page,n).is_some_and(|ctx|super::semantic_core::relevance(goal,ctx)>=2))))
 }
-#[derive(Default)]
-pub struct ReplacementPlanner{
-    attempted:std::collections::HashSet<(String,String)>,
-    typed:Option<(String,String)>,
-    stage:Option<usize>,
+/// Recovery must not spend its attempt budget reopening the current resource.
+/// Retain distinct section anchors and query changes; these can reveal evidence.
+/// Dropping a query/fragment on the same path only discards current progress.
+fn recovery_reopens_current_resource(current: &str, target: &str) -> bool {
+    let (Ok(current), Ok(target)) = (url::Url::parse(current), url::Url::parse(target)) else {
+        return false;
+    };
+    if !matches!(current.scheme(), "https" | "http") || current.origin() != target.origin()
+        || current.path() != target.path() {
+        return false;
+    }
+    let query_unchanged_or_removed = target.query() == current.query() || target.query().is_none();
+    let fragment_unchanged_or_removed = target.fragment() == current.fragment() || target.fragment().is_none();
+    query_unchanged_or_removed && fragment_unchanged_or_removed
 }
-impl ReplacementPlanner{
-    pub fn set_stage(&mut self,stage:usize){
-        if self.stage!=Some(stage){
-            self.stage=Some(stage);self.attempted.clear();self.typed=None;
-        }
-    }
-    pub fn note(&mut self,goal:&str,before:&DomSnapshot,action:&BrowserAction,ok:bool){
-        if !ok{return;}
-        if let BrowserAction::TypeText{node_id,text,is_sensitive:false}=action{
-            if public_query(goal).as_ref()==Some(text){
-                if let Some(n)=control(before,node_id){self.typed=Some((before.origin.clone(),n.label.clone()));}
-            }
-        }
-        if matches!(action,BrowserAction::PressKey{key,..} if key=="Enter"){self.typed=None;}
-    }
-    /// Choose a distinct, directly grounded public action. Normal policy and
-    /// live binding must still run after this decision.
-    pub fn next(&mut self,goal:&str,page:&DomSnapshot,ledger:&ObjectiveLedger,routes:&super::semantic_core::RouteLedger)->Option<BrowserAction>{
-        self.next_for_stage(goal,goal,page,ledger,routes)
-    }
-    pub fn next_for_stage(&mut self,goal:&str,objective:&str,page:&DomSnapshot,ledger:&ObjectiveLedger,routes:&super::semantic_core::RouteLedger)->Option<BrowserAction>{
-        if !super::deliberation::read_only(goal)||ledger.active()||
-            super::prerequisites::route_values(goal).is_some()||super::prerequisites::filter_constraints(goal).is_some()||
-            super::deliberation::error_page(page)||super::recovery::authentication_gate(page)||page.text_excerpt.starts_with("Active dialog:"){return None;}
-        let mut proposals=Vec::<(i32,String,BrowserAction)>::new();
-        let query=public_query(goal);
-        for n in &page.interactive_nodes{
-            if n.is_sensitive||n.is_submit{continue;}
-            if off_topic(goal,&n.label){continue;}
-            if let Some(q)=query.as_ref(){
-                if search_field(n){
-                    if self.typed.as_ref().is_some_and(|(origin,label)|origin==&page.origin&&label==&n.label)&&n.search_state.as_deref()==Some("filled"){
-                        proposals.push((95,format!("enter:{}",n.label),BrowserAction::PressKey{node_id:n.node_id.clone(),key:"Enter".into()}));
-                    }else if n.search_state.as_deref()==Some("empty"){
-                        proposals.push((90,format!("type:{}",n.label),BrowserAction::TypeText{node_id:n.node_id.clone(),text:q.clone(),is_sensitive:false}));
-                    }
-                }else if n.href.is_none()&&matches!(n.role.as_str(),"button"|"link")&&phrase(&n.label,"search"){
-                    proposals.push((65,format!("search:{}",n.label),BrowserAction::Click{node_id:n.node_id.clone(),element_label:n.label.clone(),is_submit:false}));
-                }
-            }
-            if let Some(url)=n.href.as_ref(){
-                if !routes.allowed(url)||!relevant_navigation(goal,page,url){continue;}
-                let label_score=super::semantic_core::relevance(goal,&n.label) as i32;
-                let path=url::Url::parse(url).ok().map(|u|u.path().replace(['-','_','/']," ")).unwrap_or_default();
-                let path_score=super::semantic_core::relevance(goal,&path) as i32;
-                let exact=query.as_ref().is_some_and(|q|phrase(&format!("{} {path}",n.label),q));
-                let stage_score=super::semantic_core::stage_relevance(goal,objective,&format!("{} {path}",n.label)) as i32;
-                let score=if exact{110}else{label_score*20+path_score*10+stage_score*35+if docs_waypoint(goal,&n.label,url){35}else{0}};
-                if score>=20{proposals.push((score,format!("link:{url}"),BrowserAction::Navigate{url:url.clone()}));}
-            }
-        }
-        proposals.sort_by(|a,b|b.0.cmp(&a.0));
-        for (_,key,action) in proposals{
-            if self.attempted.len()>=40{break;}
-            if self.attempted.insert((page.origin.clone(),key)){return Some(action);}
-        }
-        None
-    }
-}
+mod recovery_planner;
+pub use recovery_planner::ReplacementPlanner;
 pub fn check(goal:&str,initial:&str,page:&DomSnapshot,ledger:&ObjectiveLedger,action:&BrowserAction)->Result<(),&'static str>{
     route_guard(goal,initial,page,action)?;
     if super::skills::TaskSpec::compile(goal).is_some_and(|s|s.kind==super::skills::TargetKind::Reference){
@@ -370,6 +325,29 @@ mod tests{
   assert!(check(g,&p.origin,&p,&l,&BrowserAction::Navigate{url:"https://one.example/pricing".into()}).is_err());
   assert!(check(g,&p.origin,&p,&l,&BrowserAction::Complete{summary:"Done".into()}).is_err());
  }
+ #[test]fn recovery_skips_current_resource_without_losing_distinct_sections_or_queries(){
+    let current="https://example.org/search?q=rust#results";
+    for target in [current,"https://example.org/search?q=rust","https://example.org/search"] {
+        assert!(recovery_reopens_current_resource(current,target),"{target}");
+    }
+    for target in ["https://example.org/search?q=python","https://example.org/search?q=rust#next",
+        "https://example.org/reference","https://other.example/search?q=rust#results"] {
+        assert!(!recovery_reopens_current_resource(current,target),"{target}");
+    }
+ }
+ #[test]fn replacement_skips_current_document_and_selects_observed_reference(){
+    let mut p=page();
+    p.origin="https://example.org/".into();
+    p.interactive_nodes=vec![node("home","SQL INSERT reference",Some("https://example.org/")),
+        node("right","SQL INSERT",Some("https://example.org/sql-insert.html"))];
+    let goal="Find the SQL INSERT reference and report its syntax.";
+    let ledger=ObjectiveLedger::new(goal);
+    let mut planner=ReplacementPlanner::default();
+    let mut routes=super::super::semantic_core::RouteLedger::default();
+    routes.observe(0,&p.origin);
+    assert!(matches!(planner.next(goal,&p,&ledger,&routes),Some(BrowserAction::Navigate{url}) if url.ends_with("/sql-insert.html")));
+    assert!(planner.next(goal,&p,&ledger,&routes).is_none());
+ }
  #[test]fn replacement_uses_ranked_observed_links_and_never_repeats(){
   let mut p=page();p.interactive_nodes.push(node("unrelated","Televisions",Some("https://example.org/televisions")));
   let g="Find the SQL INSERT reference and report its syntax.";let l=ObjectiveLedger::new(g);
@@ -385,10 +363,21 @@ mod tests{
   let mut planner=ReplacementPlanner::default();let mut routes=super::super::semantic_core::RouteLedger::default();routes.observe(0,&p.origin);
   planner.set_stage(0);
   assert!(matches!(planner.next_for_stage(goal,"Read compatibility",&p,&l,&routes),Some(BrowserAction::Navigate{url}) if url.ends_with("/compatibility")));
-  assert!(matches!(planner.next_for_stage(goal,"Read compatibility",&p,&l,&routes),Some(BrowserAction::Navigate{url}) if url.ends_with("/installation")));
+  // A different stage's subject is not a recovery alternative.
+  assert!(planner.next_for_stage(goal,"Read compatibility",&p,&l,&routes).is_none());
   assert!(planner.next_for_stage(goal,"Read compatibility",&p,&l,&routes).is_none());
   planner.set_stage(1);routes.observe(1,&p.origin);
   assert!(matches!(planner.next_for_stage(goal,"Read installation",&p,&l,&routes),Some(BrowserAction::Navigate{url}) if url.ends_with("/installation")));
+  planner.set_stage(0);routes.observe(0,&p.origin);
+  assert!(planner.next_for_stage(goal,"Read compatibility",&p,&l,&routes).is_none());
+ }
+ #[test]fn replacement_does_not_replay_destination_from_a_different_page(){
+  let mut p=page();let goal="Find the SQL INSERT reference and report its syntax.";
+  let l=ObjectiveLedger::new(goal);let mut planner=ReplacementPlanner::default();
+  let mut routes=super::super::semantic_core::RouteLedger::default();routes.observe(0,&p.origin);
+  assert!(planner.next(goal,&p,&l,&routes).is_some());
+  p.origin="https://example.org/another-page".into();routes.observe(0,&p.origin);
+  assert!(planner.next(goal,&p,&l,&routes).is_none());
  }
  #[test]fn named_lookup_rejects_irrelevant_but_observed_navigation(){
   let mut p=page();

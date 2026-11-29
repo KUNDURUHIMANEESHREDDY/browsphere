@@ -37,6 +37,14 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build:css
 
+      - name: Install official Playwright core for CI-only native WebView2 inspection
+        shell: pwsh
+        run: |
+          npm ci --prefix tests/interop --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned upstream Playwright dependency failed to install' }
+          node --test tests/interop/playwright-interop-policy.test.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Playwright loopback-only policy failed' }
+
       - name: Validate frontend scripts
         shell: pwsh
         run: |
@@ -61,6 +69,18 @@ jobs:
         with:
           projectPath: src-tauri
           args: --bundles nsis
+
+      - name: Verify native capability registry and bundled bridge on real websites
+        shell: pwsh
+        timeout-minutes: 8
+        env:
+          BROWSER_CAPABILITY_TEST: '1'
+        run: |
+          # Uses the just-built Tauri executable and a disposable WebView2
+          # profile. The native command registration and frontend bridge must
+          # both work; no Ollama download or mock website is required.
+          ./tests/e2e/run-lucia-cross-site-live.ps1 -OnlyCompatibility -CdpPort 9277
+          if ($LASTEXITCODE -ne 0) { throw 'Native capability integration or live browser compatibility failed' }
 
       - name: Run isolated native Lucia multi-step and recovery E2E
         shell: pwsh

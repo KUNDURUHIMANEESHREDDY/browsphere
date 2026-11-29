@@ -1,0 +1,39 @@
+{
+  "type": "object",
+  "properties": {
+    "evaluation_previous_goal": {
+      "type": "string",
+      "maxLength": 180
+    },
+    "memory": {
+      "type": "string",
+      "maxLength": 180
+    },
+    "next_goal": {
+      "type": "string",
+      "maxLength": 180
+    },
+    "action": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "propose_browser_action": {}
+        },
+        "required": [
+          "propose_browser_action"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "evaluation_previous_goal",
+    "memory",
+    "next_goal",
+    "action"
+  ],
+  "additionalProperties": false
+}

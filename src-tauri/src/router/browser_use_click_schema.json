@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "properties": {
+    "click": {
+      "type": "object",
+      "properties": {
+        "index": {
+          "minimum": 1,
+          "type": "integer",
+          "description": "Element index from browser_state"
+        }
+      },
+      "required": [
+        "index"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "click"
+  ],
+  "additionalProperties": false
+}

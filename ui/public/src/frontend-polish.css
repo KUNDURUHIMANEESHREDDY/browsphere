@@ -1,0 +1,44 @@
+/* Browsphere shell polish, without changing browser content or Lucia task state. */
+
+/* Clear keyboard focus on icon-only toolbar buttons and browser controls. */
+:where(.macos-toolbar, #leftSidebar, #readerToolbar, #findInPageBar,
+       #separateTabStrip, #browsphereSettingsModal, #tabOverviewModal)
+  :where(button, a, input, select, textarea):focus-visible {
+  outline: 2px solid var(--browsphere-blue);
+  outline-offset: 3px;
+}
+.macos-toolbar [data-window-action]:focus-visible {
+  outline-offset: 5px;
+}
+.macos-toolbar [data-window-action]:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
+/* Prevent flex items from forcing the address field out of the toolbar at
+   high Windows scaling / minimum supported window width. */
+.macos-toolbar > .flex-1 {
+  min-width: 0;
+}
+.macos-toolbar #omnibarInput {
+  min-width: 0;
+}
+@media (max-width: 1100px) {
+  .macos-toolbar { padding-inline: 10px; column-gap: 6px; }
+  .macos-toolbar > :first-child { gap: 3px; }
+  .macos-toolbar > :last-child { gap: 2px; }
+  .macos-toolbar > .flex-1 { margin-inline: 3px; }
+}
+
+/* Respect Windows' reduced-motion preference even before app settings load. */
+@media (prefers-reduced-motion: reduce) {
+  .browsphere-window *,
+  .browsphere-window *::before,
+  .browsphere-window *::after,
+  #hudToast {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

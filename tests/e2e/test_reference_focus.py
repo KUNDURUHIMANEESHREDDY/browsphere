@@ -5,7 +5,7 @@ ROOT=Path(__file__).resolve().parents[2]
 EDGE=Path(os.environ.get("ProgramFiles(x86)",r"C:\Program Files (x86)"))/"Microsoft/Edge/Application/msedge.exe"
 source=(ROOT/"src-tauri/src/agent/dom_extractor.rs").read_text(encoding="utf-8")
 template=re.search(r'r#"\(function\(\) \{\{(.*?)\}\}\)\(\);"#',source,re.S).group(0)[3:-2]
-js=template.replace("{request_id}","reference-probe").replace("{max_nodes}","120").replace("{max_text_chars}","24000").replace("{{","{").replace("}}","}").rstrip(";")
+js=template.replace("{request_id}","reference-probe").replace("{max_nodes}","120").replace("{max_text_chars}","24000").replace("{{","{").replace("}}","}").replace("{playwright_accessibility}", (ROOT / "src-tauri/src/agent/upstream/playwright_link_semantics.js").read_text(encoding="utf-8")).rstrip(";")
 a="DO NOTHING skips the conflicting insertion when the requested row already exists."
 b="DO UPDATE updates the matching row with the specified column values."
 long="".join("<p>Unrelated section "+str(i)+". "+("Background explanation of a public reference. "*24)+"</p>" for i in range(35))

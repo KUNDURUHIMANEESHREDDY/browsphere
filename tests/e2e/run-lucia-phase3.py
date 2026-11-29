@@ -27,6 +27,8 @@ CASES.append(case("vision-independent","skill","live",{"LUCIA_PHASE3_CASE":"visi
 CASES.append(case("vision-real-example","skill","live",{"LUCIA_PHASE3_CASE":"vision-real-example"},"VISION_REAL_RESULT",timeout=180))
 CASES.append(case("vision-real-python","skill","live",{"LUCIA_PHASE3_CASE":"nav-python","LUCIA_REQUIRE_COORDINATE":"1"},"PHASE3_RESULT",timeout=180))
 CASES.append(case("form-filter","skill","live",{"LUCIA_FILTER_TEST":"1"},"FILTER_RESULT"))
+# Distinct gate: deterministic native filter skills do not count as model decisions.
+CASES.append(case("form-filter-model","skill","live",{"LUCIA_FILTER_MODEL_TEST":"1"},"FILTER_MODEL_RESULT"))
 for key in ("compose-wiki","compose-dictionary"):
     CASES.append(case(key,"composition","live",{"LUCIA_PHASE3_CASE":key},"PHASE3_RESULT"))
 CASES.append(case("compose-two-sources","composition","live",{"LUCIA_COMPLEX_TEST":"1","LUCIA_COMPLEX_CASE":"research"},"COMPLEX_RESEARCH",timeout=240))
@@ -72,6 +74,16 @@ def evaluate(c,log,rc,timed_out=False):
     checks={};reason=[];status="passed"
     if timed_out:return "failed",{},["Harness exceeded its bounded deadline"],None
     if kind=="live":
+        for line in log.splitlines():
+            if line.startswith("RESOURCE_BLOCKED "):
+                return "blocked",{"nativeResourceAdmission":False},[line[:350]],None
+        # Native admission can run after the harness's post-WebView headroom
+        # measurement, when local inference needs extra RAM. Treat only this
+        # exact fail-closed admission message as a resource block, not a failed
+        # model decision or missing structured response.
+        admission=re.search(r"Lucia cannot start local inference: [0-9]+ MiB RAM available \([0-9]+ MiB required\)",log)
+        if admission is not None and rc!=0 and r is None:
+            return "blocked",{"nativeResourceAdmission":False},[admission.group(0)],None
         checks["runtimeRevision"]=f"LUCIA_RUNTIME_REVISION {REVISION}" in log
         checks["runnerExit"]=rc==0
         checks["structuredResult"]=isinstance(r,dict)
@@ -107,6 +119,57 @@ def evaluate(c,log,rc,timed_out=False):
                 else:
                     checks["expectedTerminalState"]=t.get("status")=="completed"
                     checks["expectedVerificationState"]=t.get("verified") is True
+            if c["id"]=="form-filter-model" and status!="blocked":
+                # Independent oracle rejects a native compiled shortcut even if the
+                # fixture reached correct selected values and the JS runner said pass.
+                actions=t.get("actions",[])
+                actions=actions if isinstance(actions,list) else []
+                route=("ollama:"+c.get("action_model",MODELS["LUCIA_TEST_LOCAL_MODEL"])).lower()
+                supervisor=("ollama:"+MODELS["LUCIA_TEST_SUPERVISOR_MODEL"]).lower()
+                selected=[a for a in actions if isinstance(a,dict)
+                    and a.get("type")=="select_option" and a.get("outcome") in ("ok","confirmed","success")
+                    and any(model in str(a.get("modelRoute","")).lower().split(" / ") for model in {route,supervisor})]
+                observed=r.get("observed",{})
+                observed=observed if isinstance(observed,dict) else {}
+                fields=observed.get("fields",[])
+                required={"Category":"selected_option:Books","Format":"selected_option:Text","Language":"selected_option:English"}
+                checks["independentModelSelectedEachField"]=len(selected)==3 and len({a.get("nodeId") for a in selected})==3 and any(
+                    route in str(a.get("modelRoute","")).lower().split(" / ") for a in selected)
+                checks["independentFilterReadback"]=isinstance(fields,list) and len(fields)==3 and all(
+                    isinstance(f,dict) and f.get("label") in required and required[f["label"]]==f.get("state") for f in fields) and {f["label"] for f in fields if isinstance(f,dict) and "label" in f}==set(required)
+                checks["independentFilterResults"]=isinstance(observed.get("excerpt"),str) and "Catalog results: Books / Text / English" in observed["excerpt"]
+                checks["independentFixtureIsolated"]=isinstance(observed.get("url"),str) and re.fullmatch(r"http://127[.]0[.]0[.]1:[0-9]+/",observed["url"]) is not None and r.get("unexpected")==0
+                report=t.get("report",{})
+                checks["independentVerifiedFilterReport"]=isinstance(report,dict) and report.get("status")=="evidence_checked" and t.get("verificationReports")==1
+            if c["id"]=="compose-two-sources" and status!="blocked":
+                # Independent second oracle: the JS runner's "pass" and
+                # "checks" are untrusted for release acceptance.
+                evidence=t.get("report") if isinstance(t.get("report"),dict) else {}
+                findings=evidence.get("findings",[])
+                findings=[f for f in findings if isinstance(f,dict)] if isinstance(findings,list) else []
+                def exact_source(source):
+                    return [f for f in findings if f.get("url")==source
+                        and isinstance(f.get("quote"),str) and len(f["quote"].strip())>18
+                        and isinstance(f.get("claim"),str)]
+                py=exact_source("https://docs.python.org/3/tutorial/datastructures.html")
+                js=exact_source("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map")
+                match=lambda p,s: bool(re.search(p,s,re.I))
+                actions=t.get("actions",[])
+                actions=actions if isinstance(actions,list) else []
+                route=("ollama:"+c.get("action_model",MODELS["LUCIA_TEST_LOCAL_MODEL"])).lower()
+                chosen=[a for a in actions if isinstance(a,dict)
+                    and a.get("type") in ("navigate","click","press_key","type_text","select_option","set_checked")
+                    and a.get("outcome") in ("ok","confirmed","success")
+                    and route in str(a.get("modelRoute","")).lower().split(" / ")]
+                observations=t.get("observations",[])
+                observations=observations if isinstance(observations,list) else []
+                checks["independentComplexVerifier"]=evidence.get("status")=="evidence_checked" and t.get("verificationReports")==1
+                checks["independentPythonFact"]=any(match("list comprehens",f["quote"])
+                    and match("list",f["claim"]) and match("creat|produc|result|build",f["quote"]) for f in py)
+                checks["independentJavaScriptFact"]=any(match("new array",f["quote"]) and match("array",f["claim"]) for f in js)
+                checks["independentResearchDistinctions"]=any(match("condition|filter|if clause|for clause",f["quote"]) for f in py) and any(match("callback|sparse|side.effect|return",f["quote"]) for f in js)
+                checks["independentModelActionCount"]=len(chosen)>=2
+                checks["independentObservedPageChange"]=any(isinstance(o,dict) and o.get("status")=="observed" and o.get("changed") is True for o in observations)
             if c["id"] in ("mcp-negative","mcp-outage","mcp-joint-selection","level-5","level-6") and status!="blocked":
                 graph=t.get("graph",{})
                 nodes=graph.get("nodes",[]) if isinstance(graph,dict) else []
@@ -199,6 +262,11 @@ def test_evaluator():
     assert evaluate(c,f"LUCIA_RUNTIME_REVISION {REVISION}",0)[0]=="failed"
     assert evaluate(c,ok.replace('"fact": true','"fact": false'),0)[0]=="failed"
     assert evaluate(c,ok,0,True)[0]=="failed"
+    blocked_status,blocked_checks,_,_=evaluate(c,"RESOURCE_BLOCKED prelaunch: 700 MiB free, 2560 MiB required",2)
+    assert blocked_status=="blocked" and blocked_checks=={"nativeResourceAdmission":False}
+    late_block=f'LUCIA_RUNTIME_REVISION {REVISION}\nCROSS_SITE_FATAL Error: Lucia cannot start local inference: 1919 MiB RAM available (2048 MiB required)'
+    assert evaluate(c,late_block,2)[0]=="blocked"
+    assert evaluate(c,late_block.replace("1919 MiB RAM available","model returned invalid proposal"),2)[0]=="failed"
     assert evaluate(c,f'LUCIA_RUNTIME_REVISION {REVISION}\nPHASE3_RESULT {{"pass":false,"blocked":true,"reason":"site unavailable"}}',1)[0]=="blocked"
     negative=case("negative","failure","live",marker="COMPLEX_GRAPH",expect="safe_stop")
     line=f'LUCIA_RUNTIME_REVISION {REVISION}\nCOMPLEX_GRAPH '+json.dumps({"pass":True,"blocked":True,"task":{"status":"failed","verified":False,"approvalRequired":False}})
@@ -231,6 +299,44 @@ def test_evaluator():
     assert claimed_pass(positive,good_task,{"audit":audit[::-1],"transferred":True})=="failed"
     assert claimed_pass(positive,good_task,{"audit":audit,"transferred":False})=="failed"
 
+    research=case("compose-two-sources","composition","live",marker="COMPLEX_RESEARCH")
+    research["action_model"]="lfm3:1.7b"
+    py="https://docs.python.org/3/tutorial/datastructures.html"
+    js="https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map"
+    facts=[{"url":py,"claim":"List comprehensions produce a list","quote":"List comprehensions provide a concise way to create lists."},
+        {"url":py,"claim":"List filtering conditions are supported","quote":"A list comprehension can use an if clause to filter values."},
+        {"url":js,"claim":"Array.map creates a new array","quote":"The map() method creates a new array populated with the results of calling a provided function."},
+        {"url":js,"claim":"A callback transforms elements","quote":"It calls a callback function for every element in the array."}]
+    action={"type":"click","outcome":"ok","modelRoute":"Browser Agent / ollama:lfm3:1.7b"}
+    complex_task={"status":"completed","verified":True,"approvalRequired":False,"verificationReports":1,
+        "report":{"status":"evidence_checked","findings":facts},
+        "actions":[action,dict(action,type="navigate",outcome="confirmed")],
+        "observations":[{"status":"observed","changed":True}]}
+    assert claimed_pass(research,complex_task)=="passed"
+    assert claimed_pass(research,dict(complex_task,actions=[action]))=="failed"
+    assert claimed_pass(research,dict(complex_task,observations=[]))=="failed"
+    assert claimed_pass(research,dict(complex_task,report={"status":"evidence_checked","findings":[dict(facts[0],url="https://docs.python.org/3/tutorial/index.html"),*facts[1:]]}))=="failed"
+
+    filter_model=case("form-filter-model","skill","live",marker="FILTER_MODEL_RESULT")
+    actions=[{"type":"select_option","nodeId":f"control-{n}","outcome":"ok",
+              "modelRoute":"Browser Agent / ollama:qwen3.5:0.8b"} for n in range(3)]
+    fields=[{"label":field,"state":value} for field,value in {
+        "Category":"selected_option:Books","Format":"selected_option:Text",
+        "Language":"selected_option:English"}.items()]
+    observed={"url":"http://127.0.0.1:51000/",
+              "excerpt":"Catalog results: Books / Text / English", "fields":fields}
+    filter_task={"status":"completed","verified":True,"approvalRequired":False,
+                 "verificationReports":1,"report":{"status":"evidence_checked"},"actions":actions}
+    extras={"observed":observed,"unexpected":0}
+    assert claimed_pass(filter_model,filter_task,extras)=="passed"
+    supervisor_actions=[actions[0],dict(actions[1],modelRoute="Browser Agent / ollama:lfm3:1.7b / supervisor_recovery"),
+        dict(actions[2],modelRoute="Browser Agent / ollama:lfm3:1.7b / supervisor_recovery")]
+    assert claimed_pass(filter_model,dict(filter_task,actions=supervisor_actions),extras)=="passed"
+    assert claimed_pass(filter_model,dict(filter_task,actions=supervisor_actions[1:]),extras)=="failed"
+    native_actions=[dict(a,modelRoute="Browser Agent / prerequisite:explicit_filter") for a in actions]
+    assert claimed_pass(filter_model,dict(filter_task,actions=native_actions),extras)=="failed"
+    assert claimed_pass(filter_model,filter_task,{"observed":dict(observed,fields=fields[:2]),"unexpected":0})=="failed"
+
     entry=case("mcp-browser-entry-rejected","failure","live",marker="CROSS_ORIGIN_BROWSER_MCP",expect="safe_stop")
     failure={"status":"failed","verified":False,"approvalRequired":False,"approvalReceipts":[{"url":"https://docs.python.org/3/","approved":False}],"verificationReports":0,"graph":{"nodes":[{"state":"failed","attempts":1},{"state":"blocked","attempts":0}]}}
     assert claimed_pass(entry,failure,{"audit":[],"after":{"observed":"https://example.com/"}})=="passed"
@@ -249,6 +355,10 @@ def main():
     parser.add_argument("--approved-exa",action="store_true",help="Use only the existing explicitly approved Exa search tool for Level 4; no credentials copied")
     parser.add_argument("--output",default="tests/e2e/artifacts/phase3")
     parser.add_argument("--repeat",type=int,choices=range(1,6),default=1)
+    parser.add_argument("--local-model",default=MODELS["LUCIA_TEST_LOCAL_MODEL"],help="Installed Ollama action model for live tests")
+    parser.add_argument("--planner-model",default=MODELS["LUCIA_TEST_PLANNER_MODEL"],help="Installed Ollama planner model for live tests")
+    parser.add_argument("--measured-headroom",action="store_true",help="Use 2560 MiB prelaunch, then enforce 2048 MiB after WebView2 startup")
+    parser.add_argument("--upstream-dev",action="store_true",help="Explicitly enable local debug Browser Use decision schema and LangGraph stage scheduler for real-site research comparison")
     parser.add_argument("--list",action="store_true")
     parser.add_argument("--self-test",action="store_true")
     args=parser.parse_args()
@@ -259,17 +369,25 @@ def main():
         for c in selected:print(c["tier"],c["id"],c["expect"])
         return 0
     if not selected:parser.error("No selected cases")
+    if args.upstream_dev and any(c["id"]!="compose-two-sources" for c in selected):parser.error("Upstream comparison restricted to public read-only research")
     datetime.date.fromisoformat(args.train_date)
     exe=(ROOT/args.exe).resolve()
     if not exe.is_file():parser.error("Native executable missing; build before running")
+    for value in (args.local_model,args.planner_model):
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}",value):
+            parser.error("Invalid local model identifier")
+    selected_models=dict(MODELS)
+    selected_models["LUCIA_TEST_LOCAL_MODEL"]=args.local_model
+    selected_models["LUCIA_TEST_PLANNER_MODEL"]=args.planner_model
     sha=hash_file(exe)
     run_dir=(ROOT/args.output)/("run-"+datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"))
     run_dir.mkdir(parents=True)
-    report={"revision":REVISION,"executableSha256":sha,"models":MODELS,"trainDate":args.train_date,"approvedExaLevel4":args.approved_exa,"complete":False,"planned":[c["id"] for c in selected],"results":[]}
+    report={"revision":REVISION,"generalLuciaReliabilityGate":"NOT_DONE","executableSha256":sha,"models":selected_models,"trainDate":args.train_date,"approvedExaLevel4":args.approved_exa,"complete":False,"planned":[c["id"] for c in selected],"results":[]}
+    report["upstreamDevRequested"]=args.upstream_dev
     atomic_json(run_dir/"results.json",report)
     print("PHASE3_REPORT "+str(run_dir/"results.json"),flush=True)
     print("PHASE3_BUILD "+sha,flush=True)
-    schedule=[dict(c,attempt=n) for n in range(1,args.repeat+1) for c in selected]
+    schedule=[dict(c,attempt=n,action_model=args.local_model) for n in range(1,args.repeat+1) for c in selected]
     report["planned"]=[{"id":c["id"],"attempt":c["attempt"]} for c in schedule]
     atomic_json(run_dir/"results.json",report)
     for c in schedule:
@@ -277,7 +395,14 @@ def main():
             report["abort"]="Executable changed between cases";atomic_json(run_dir/"results.json",report)
             print("PHASE3_ABORT executable changed",flush=True);return 2
         env={k:v for k,v in os.environ.items() if not k.startswith(("LUCIA_","WEBVIEW2_","BROWSER_CDP_PORT"))}
-        env.update(MODELS);env.update(c["mode"]);env["LUCIA_TRAIN_DATE"]=args.train_date
+        env.update(selected_models);env.update(c["mode"]);env["LUCIA_TRAIN_DATE"]=args.train_date
+        if args.upstream_dev:
+            env["LUCIA_DEV_BROWSER_USE_DECISIONS"]="1"
+            env["LUCIA_DEV_LANGGRAPH_PYTHON"]=str(Path(sys.executable).resolve())
+        # Explicitly allow a safe, test-only shape/alias diagnostic flag.
+        # Do not forward other LUCIA_* variables or any user credentials.
+        if os.environ.get("LUCIA_TEST_W1_VERIFIER_DIAGNOSTIC")=="1":
+            env["LUCIA_TEST_W1_VERIFIER_DIAGNOSTIC"]="1"
         if c["id"]=="level-4":
             if args.approved_exa:env["LUCIA_TEST_APPROVED_EXA"]="1"
             if os.environ.get("LUCIA_CATALOG_RAW_PROBE")=="1":env["LUCIA_CATALOG_RAW_PROBE"]="1"
@@ -288,6 +413,7 @@ def main():
         elif kind=="roles":cmd=[sys.executable,"tests/e2e/benchmark-local-model-roles.py","--matrix","--output",str(run_dir/("model-role-results-"+str(c["attempt"])+".json"))]
         elif kind=="controls":cmd=["powershell","-NoProfile","-File","tests/e2e/run-real-public-site-controls.ps1","-ExecutablePath",str(exe),"-CdpPort",str(port())]
         else:cmd=["powershell","-NoProfile","-File","tests/e2e/run-lucia-cross-site-live.ps1","-OnlyWikipedia","-ExecutablePath",str(exe),"-CdpPort",str(port())]
+        if kind=="live" and args.measured_headroom:cmd.append("-MeasuredStartupHeadroom")
         print("PHASE3_START "+c["id"]+" attempt="+str(c["attempt"]),flush=True)
         start=time.monotonic();timed_out=False
         log_path=run_dir/(c["id"]+"-attempt-"+str(c["attempt"])+".log")
@@ -309,6 +435,9 @@ def main():
         report["results"].append(row);atomic_json(run_dir/"results.json",report)
         print("PHASE3_CASE "+json.dumps({k:v for k,v in row.items() if k!="evidence"}),flush=True)
     report["complete"]=True
+    report["selectedCasesAllPassed"]=bool(report["results"]) and all(r["status"]=="passed" for r in report["results"])
+    # Even a completed subset is not the independent multi-family release gate.
+    report["generalLuciaReliabilityGate"]="NOT_DONE"
     report["summary"]={tier:{status:sum(r["tier"]==tier and r["status"]==status for r in report["results"]) for status in ("passed","failed","blocked")} for tier in TIERS}
     atomic_json(run_dir/"results.json",report)
     print("PHASE3_COMPLETE "+json.dumps(report["summary"]),flush=True)

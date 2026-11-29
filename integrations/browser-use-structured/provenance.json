@@ -1,0 +1,11 @@
+{
+  "commit": "6811d70c52c4188f2dd6005e31957cb8cd6b1cfb",
+  "version": "0.11.0",
+  "source": "https://github.com/browser-use/browser-use",
+  "source_hashes": {
+    "browser_use/tools/views.py": "0d7eb3661c2e2afe48c0cbbd4a404c791702474f62ede1336a5100e376f9f4fa",
+    "browser_use/tools/registry/views.py": "e2bdeacac104e5430447e1bb3ed5358fa465b1b29b52eebed5e18c37ac511bd0",
+    "browser_use/agent/views.py": "620aebc72c2ad6c1b2846f2817d06ea88ec1b2fc31ec57969248634412fcd491"
+  },
+  "scope": "Pure action models and upstream AgentOutput decision types; no upstream browser executor"
+}

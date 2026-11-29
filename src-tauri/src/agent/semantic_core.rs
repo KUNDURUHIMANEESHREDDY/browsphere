@@ -70,6 +70,55 @@ pub fn stage_relevance(goal:&str,objective:&str,text:&str)->usize{
     let focus=stage_focus(goal,objective);
     focus.intersection(&tokens(text)).count()
 }
+/// A snippet is discovery evidence only. It can rank an actual observed link,
+/// but cannot establish a fact or grant navigation permission.
+pub fn result_context<'a>(page:&'a DomSnapshot,node:&DomNodeSummary)->Option<&'a str>{
+    if node.is_sensitive||node.is_submit||!(node.tag=="a"||node.role=="link"){return None;}
+    page.structure.result_contexts.get(&node.node_id).map(String::as_str)
+}
+fn inflected_tokens(s:&str)->HashSet<String>{
+    tokens(s).into_iter().map(|w|if w.len()>=5&&w.ends_with('s'){w[..w.len()-1].to_owned()}else{w}).collect()
+}
+/// Only an original-goal-anchored quoted reference subject gets the stronger
+/// result-card scoring. Website names and generic site chrome are not topics.
+pub fn reference_result_score(goal:&str,objective:&str,page:&DomSnapshot,node:&DomNodeSummary)->Option<i32>{
+    if !super::deliberation::read_only(goal)||node.is_sensitive||node.is_submit{return None;}
+    let (_,rest)=objective.split_once('\'')?;
+    let (subject,_)=rest.split_once('\'')?;
+    if !objective.to_ascii_lowercase().starts_with("search within ")||subject.len()>80||!goal.to_ascii_lowercase().contains(&subject.to_ascii_lowercase()){return None;}
+    let wanted=inflected_tokens(subject);
+    if !(2..=5).contains(&wanted.len()){return None;}
+    let origin=url::Url::parse(&page.origin).ok()?;
+    // Strict result ranking begins on observed search pages, not on a
+    // documentation homepage where the user still needs to find a search box.
+    let result_page=super::deliberation::search_listing(page)||!page.structure.result_contexts.is_empty()
+        ||origin.path_segments().is_some_and(|mut s|s.any(|p|matches!(p,"search"|"search.html"|"results"|"search-results")))
+        ||origin.query_pairs().any(|(k,_)|k=="q");
+    if !result_page{return None;}
+    // An ineligible result receives zero, never broad original-goal fallback.
+    if !(node.tag=="a"||node.role=="link"){return Some(0);}
+    let Some(href)=node.href.as_deref().and_then(|u|url::Url::parse(u).ok())else{return Some(0);};
+    if href.scheme()!="https"||href.origin()!=origin.origin()||!href.username().is_empty()||href.password().is_some(){return Some(0);}
+    if href.path()==origin.path() && href.fragment()==origin.fragment(){return Some(0);}
+    let snippet=result_context(page,node).unwrap_or_default();
+    let identity=format!("{} {} {}",node.label,href.path(),href.fragment().unwrap_or_default());
+    let identity_tokens=inflected_tokens(&identity);
+    let snippet_tokens=inflected_tokens(snippet);
+    let identity_hits=wanted.intersection(&identity_tokens).count();
+    let context_hits=wanted.intersection(&snippet_tokens).count();
+    let lower=identity.to_ascii_lowercase();
+    let release=["whatsnew","what's new","what?s new","release notes","changelog","release-notes"].iter().any(|s|lower.contains(s));
+    let release_requested=["what's new","what?s new","release notes","changelog"].iter().any(|s|subject.to_ascii_lowercase().contains(s));
+    if release&&!release_requested{return Some(0);}
+    let reference=["/tutorial/","/reference/","/guide/","/manual/","/library/"].iter().any(|s|lower.contains(s));
+    let exact_title=inflected_tokens(&node.label)==wanted;
+    let exact_section=href.fragment().is_some_and(|part|inflected_tokens(part)==wanted);
+    // Full visible identity is sufficient even if async snippets have not
+    // arrived. Snippet-only matches must belong to a reference-like link.
+    // Neither is factual evidence or an authorization to navigate.
+    if identity_hits!=wanted.len()&&!(reference&&wanted.iter().all(|w|identity_tokens.contains(w)||snippet_tokens.contains(w))){return Some(0);}
+    Some(100+identity_hits as i32*12+context_hits as i32*8+if reference{35}else{0}+if exact_section{65}else if exact_title{50}else{0})
+}
 pub fn rank_for_stage(page:&DomSnapshot,goal:&str,objective:&str,limit:usize)->Vec<DomNodeSummary>{
     let focused=stage_focus(goal,objective);
     let mut ranked=rank(page,goal,page.interactive_nodes.len());
@@ -79,7 +128,7 @@ pub fn rank_for_stage(page:&DomSnapshot,goal:&str,objective:&str,limit:usize)->V
         let exact=label.intersection(&focused).count();
         let path=n.href.as_deref().and_then(|v|url::Url::parse(v).ok()).map(|u|tokens(u.path())).unwrap_or_default();
         let matching=path.intersection(&focused).count();
-        if n.is_sensitive||n.is_submit{0}else{exact*3+matching}
+        if n.is_sensitive||n.is_submit{0}else{match reference_result_score(goal,objective,page,n){Some(score)=>score as usize,None=>exact*3+matching}}
     };
     ranked.sort_by_key(|n|std::cmp::Reverse(priority(n)));
     ranked.truncate(limit);ranked
@@ -301,6 +350,43 @@ mod tests{
   assert_eq!(rank(&p,g,2)[0].node_id,"docs");
   assert!(relevant_link(g,&p,"https://example.org/sql-insert.html"));
   assert!(!relevant_link(g,&p,"https://example.org/pricing"));
+ }
+ #[test]fn reference_result_context_ranks_reference_over_release_notes(){
+  let mut release=n("news","a","link","What is new in Rust");release.href=Some("https://example.org/whatsnew/1.html".into());
+  let mut reference=n("guide","a","link","Data model");reference.href=Some("https://example.org/tutorial/model.html".into());
+  let mut p=page(vec![release,reference]);
+  p.structure.result_contexts.insert("news".into(),"Pattern matching was introduced in this release.".into());
+  p.structure.result_contexts.insert("guide".into(),"Pattern matching selects a branch based on a value.".into());
+  let g="Find the pattern matching reference in the official Rust documentation";
+  let stage="Search within the Rust docs for 'pattern matching' reference section";
+  assert_eq!(rank_for_stage(&p,g,stage,2)[0].node_id,"guide");
+  assert!(reference_result_score(g,stage,&p,&p.interactive_nodes[1]).unwrap()>reference_result_score(g,stage,&p,&p.interactive_nodes[0]).unwrap());
+  assert!(reference_result_score(g,"Search within Rust docs for 'account credentials' reference section",&p,&p.interactive_nodes[1]).is_none());
+  p.interactive_nodes[1].is_sensitive=true;
+  assert!(result_context(&p,&p.interactive_nodes[1]).is_none());
+ }
+ #[test]fn reference_title_without_snippet_beats_generic_and_wrong_source(){
+  let mut exact=n("exact","a","link","Pattern matching");exact.href=Some("https://example.org/tutorial/model.html".into());
+  let mut release=n("release","a","link","Pattern matching release notes");release.href=Some("https://example.org/whatsnew/latest.html".into());
+  let mut wrong=n("wrong","a","link","Pattern matching");wrong.href=Some("https://other.example/tutorial/model.html".into());
+  let mut home=n("home","a","link","Pattern matching");home.href=Some("https://example.org/search.html".into());
+  let mut p=page(vec![release,wrong,home,exact]);p.origin="https://example.org/search.html?q=pattern".into();
+  let g="Find the pattern matching reference in the official Rust documentation";
+  let stage="Search within the Rust docs for 'pattern matching' reference section";
+  assert_eq!(rank_for_stage(&p,g,stage,4)[0].node_id,"exact");
+  for node in &p.interactive_nodes[..3]{assert_eq!(reference_result_score(g,stage,&p,node),Some(0));}
+  assert!(reference_result_score(g,stage,&p,&p.interactive_nodes[3]).unwrap()>=100);
+  p.origin="https://example.org/".into();assert!(reference_result_score(g,stage,&p,&p.interactive_nodes[3]).is_none());
+ }
+ #[test]fn exact_reference_section_beats_nested_and_generic_results(){
+  let mut broad=n("broad","a","link","Data model");broad.href=Some("https://example.org/tutorial/model.html".into());
+  let mut nested=n("nested","a","link","Nested pattern matching");nested.href=Some("https://example.org/tutorial/model.html#nested-pattern-matching".into());
+  let mut exact=n("exact","a","link","Pattern matching");exact.href=Some("https://example.org/tutorial/model.html#pattern-matching".into());
+  let mut p=page(vec![nested,broad,exact]);
+  for id in ["broad","nested","exact"]{p.structure.result_contexts.insert(id.into(),"Pattern matching selects a branch based on a value.".into());}
+  let g="Find the pattern matching reference in the official Rust documentation";
+  let stage="Search within the Rust docs for 'pattern matching' reference section";
+  assert_eq!(rank_for_stage(&p,g,stage,3)[0].node_id,"exact");
  }
  #[test]fn active_stage_prioritizes_its_relevant_control_and_navigation(){
   let mut first=n("first","a","link","First installation guide");first.href=Some("https://example.org/install".into());

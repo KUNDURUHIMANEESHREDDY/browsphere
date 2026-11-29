@@ -192,7 +192,73 @@ pub fn parse_generated_plan(goal: &str, raw: &str) -> anyhow::Result<TaskPlan> {
     let semantic_provenance=if rejected_ungrounded_advisory{
         Some("rejected_ungrounded_advisory_native_policy")
     }else{semantic.as_ref().map(|_|"model_proposed")};
-    Ok(TaskPlan { goal: goal.to_string(), stages, semantic, semantic_provenance })
+    let mut plan=TaskPlan { goal: goal.to_string(), stages, semantic, semantic_provenance };
+    // Some planners split an unordered current-page dropdown request into one
+    // Browser stage per field. That makes the agent replay clicks solely to
+    // satisfy artificial stage activity requirements after all values are
+    // already correct. Merge only equivalent Browser stages; never collapse
+    // explicitly ordered user work, Form stages, research or verification.
+    let lower=goal.to_ascii_lowercase();
+    if super::prerequisites::quoted_select_pairs(goal).is_some()
+        && ["on this page","on the current page","current page"].iter().any(|s|lower.contains(s))
+        && super::semantic_task::ExplicitContract::extract(goal).ordered.is_empty()
+        && plan.stages.len()>2
+        && plan.stages[..plan.stages.len()-1].iter().all(|s|s.specialist==Specialist::Browser)
+    {
+        let verification=plan.stages.last().cloned().expect("native verifier stage");
+        plan.stages=vec![SpecialistStage {
+            specialist:Specialist::Browser,
+            objective:format!("Set the requested visible dropdowns: {goal}").chars().take(200).collect(),
+            success_criteria:"Every requested selected value matches an exact native public select control".into(),
+            status:"pending"
+        },verification];
+        plan.semantic=None;
+        plan.semantic_provenance=Some("native_unordered_quoted_select_compaction");
+    }
+    Ok(plan)
+}
+
+/// A user-supplied starting documentation page is context, not an unfinished
+/// navigation instruction invented by a planner. Remove *only* a redundant
+/// homepage-only first stage after a readable, exact native starting-page
+/// observation. Subsequent discovery and verification stages remain intact;
+/// this does not count as a model-selected browser action or verified finding.
+pub fn omit_observed_starting_documentation_stage(
+    plan:&mut TaskPlan, initial_origin:&str, observed:&DomSnapshot,
+)->bool {
+    let intent=plan.goal.trim_start().to_ascii_lowercase();
+    if !intent.starts_with("starting from ") || !intent.contains("documentation homepage")
+        || !super::semantic_task::ExplicitContract::extract(&plan.goal).ordered.is_empty()
+        || plan.semantic.is_some() || plan.stages.len()<3
+        || initial_origin!=observed.origin || observed.text_excerpt.trim().chars().count()<80
+        || observed.interactive_nodes.is_empty() {
+        return false;
+    }
+    let Ok(entry)=url::Url::parse(initial_origin) else{return false};
+    if entry.scheme()!="https" || entry.host_str().is_none() {return false;}
+    let first=&plan.stages[0];
+    let objective=first.objective.trim().to_ascii_lowercase();
+    let criterion=first.success_criteria.trim().to_ascii_lowercase();
+    if first.specialist!=Specialist::Browser
+        || !(objective.starts_with("open ") || objective.starts_with("navigate to "))
+        || !objective.contains("documentation") || !objective.contains("homepage")
+        || [" and ","find ","search ","extract ","locate ","click ","compare "]
+            .iter().any(|token|objective.contains(token))
+        || !(criterion.starts_with("page opens") || criterion.starts_with("open https://")
+            || criterion.starts_with("navigate to https://")) {
+        return false;
+    }
+    for description in [&first.objective,&first.success_criteria] {
+        for token in description.split(|c:char|c.is_whitespace() || matches!(c,'('|')'|','|';')) {
+            let target=token.trim_end_matches(|c:char|matches!(c,'.'|')'|']'));
+            if !target.starts_with("https://"){continue;}
+            let Ok(url)=url::Url::parse(target) else{return false};
+            if url.host_str()!=entry.host_str(){return false;}
+        }
+    }
+    plan.stages.remove(0);
+    plan.semantic_provenance=Some("native_observed_starting_documentation_context");
+    true
 }
 
 pub struct Orchestrator {
@@ -208,6 +274,9 @@ pub struct Orchestrator {
     confirmed_navigation: Option<String>,
     stage_entry_evidence: Vec<SourceEvidence>,
     starting_origin: Option<String>,
+    // Only in memory. Verified stage source receipts are never persisted as page text.
+    completed_stage_sources: Vec<(usize, String)>,
+    last_observed_source: Option<String>,
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
@@ -226,6 +295,207 @@ fn goal_terms(goal: &str) -> Vec<String> {
         .filter(|s| s.len() >= 4 && !STOP.contains(&s.as_str()))
         .take(20)
         .collect()
+}
+
+// Reference milestones are a read-only completion guard, not a browser
+// action generator. The task's original trusted wording must contain the
+// exact subject named in a model-proposed stage; a model cannot introduce
+// an unrelated target by writing it into its own plan.
+fn milestone_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase).collect()
+}
+fn requested_reference_milestone(
+    goal: &str, stage: &SpecialistStage,
+) -> Option<(Vec<String>, Vec<String>)> {
+    if !matches!(stage.specialist, Specialist::Browser | Specialist::Research)
+        || !super::deliberation::read_only(goal) { return None; }
+    let objective = stage.objective.to_ascii_lowercase();
+    // An unfamiliar site may require a model-chosen search before arriving at
+    // the actual reference. A quoted search subject is eligible for a source
+    // milestone only when it appears in the original trusted user request;
+    // model-generated objectives cannot invent additional completion targets.
+    let (lead, target) = if objective.starts_with("search within ") {
+        let (lead, quoted) = objective.split_once(" for '")?;
+        let (target, suffix) = quoted.split_once('\'')?;
+        if !suffix.contains("reference") || target.len()>80 ||
+            !goal.to_ascii_lowercase().contains(target) {return None;}
+        (lead,target)
+    } else {
+        if !["open ", "find ", "locate "].iter().any(|verb|objective.starts_with(verb)) {
+            return None;
+        }
+        objective.rsplit_once(" for ")?
+    };
+    if target.len() > 80 { return None; }
+    let topic = milestone_words(target);
+    if !(2..=5).contains(&topic.len())
+        || !topic.iter().any(|word| word.len() >= 4
+            && !["page", "site", "home", "source", "report", "guide", "data", "task"]
+                .contains(&word.as_str())) {
+        return None;
+    }
+    let original = format!(" {} ", milestone_words(goal).join(" "));
+    if !original.contains(&format!(" {} ", topic.join(" ")))
+        && !objective.starts_with("search within ") {return None;}
+    // The search branch already required the exact quoted target as a
+    // substring of the original user request, accommodating inflections such
+    // as 'list comprehension' in 'list comprehensions' without trusting
+    // model-generated or webpage-supplied targets.
+    let excluded = ["open", "find", "locate", "the", "a", "an", "official",
+        "relevant", "reference", "documentation", "website", "page", "guide"];
+    let words = milestone_words(goal);
+    let scope = milestone_words(lead).into_iter()
+        .filter(|word| word.len() >= 3 && !excluded.contains(&word.as_str())
+            && words.contains(word))
+        .collect::<Vec<_>>();
+    Some((topic, scope))
+}
+
+/// Deny an unrelated typed query only for an explicitly scoped, user-anchored
+/// reference-search stage. This never authorizes typing, navigation, or completion.
+pub(super) fn reference_search_query_mismatch(goal: &str, stage: &SpecialistStage,
+    page: &DomSnapshot, action: &BrowserAction) -> bool {
+    if !stage.objective.to_ascii_lowercase().starts_with("search within ") { return false; }
+    let Some((topic,_))=requested_reference_milestone(goal,stage) else { return false; };
+    let BrowserAction::TypeText{node_id,text,is_sensitive:false}=action else { return false; };
+    if !page.interactive_nodes.iter().any(|n|n.node_id==*node_id&&!n.is_sensitive&&!n.is_submit
+        && matches!(n.tag.as_str(),"input"|"textarea")
+        && (n.role.eq_ignore_ascii_case("searchbox")||n.label.to_ascii_lowercase().contains("search"))) {
+        return false;
+    }
+    // Allow ordinary plural inflection and additional query context. Do not
+    // accept a site name alone as a substitute for the actual reference topic.
+    let normalize=|w:&str|if w.len()>=5&&w.ends_with('s'){w[..w.len()-1].to_owned()}else{w.to_owned()};
+    let query:HashSet<String>=milestone_words(text).iter().map(|w|normalize(w)).collect();
+    !topic.iter().all(|w|query.contains(&normalize(w)))
+}
+
+/// An observed destination must correspond to the active *reference subject*.
+/// A homepage/TOC containing one topical navigation link is not research
+/// completion. The final independent verifier still checks exact sources,
+/// quotes, and all task requirements.
+fn reference_milestone_observed(
+    goal: &str, stage: &SpecialistStage, page: &DomSnapshot,
+) -> bool {
+    let Some((topic, scope)) = requested_reference_milestone(goal, stage) else {
+        return true;
+    };
+    if super::deliberation::error_page(page) || super::deliberation::search_listing(page)
+        || page.text_excerpt.starts_with("Active dialog:") { return false; }
+    let Ok(url) = url::Url::parse(&page.origin) else { return false; };
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none()
+        || !url.username().is_empty() || url.password().is_some() { return false; }
+    let identity = milestone_words(&format!("{} {}", page.title, url.path()));
+    let title_or_path_matches = topic.iter().all(|word| identity.contains(word));
+    let excerpt = milestone_words(&page.text_excerpt).join(" ");
+    let occurrences = excerpt.matches(&topic.join(" ")).take(2).count();
+    let path_depth = url.path_segments()
+        .map(|parts| parts.filter(|part| !part.is_empty()).count()).unwrap_or(0);
+    let topic_present = title_or_path_matches || (path_depth >= 2 && occurrences >= 2);
+    let origin_identity = milestone_words(&format!("{} {}", page.title, url.host_str().unwrap_or("")));
+    let source_matches = scope.is_empty() || scope.iter().any(|word| origin_identity.contains(word));
+    topic_present && source_matches
+}
+
+/// Require an actual contiguous quote that joins the requested reference
+/// subject to a factual assertion. A long article whose sidebar mentions a
+/// topic, while unrelated paragraphs describe other APIs, is not a source
+/// acquisition receipt. This is adapted from Playwright MCP's principle of
+/// resolving actions against a fresh observed snapshot: passage text is
+/// selected from the native capture, never generated by an LLM. The final
+/// independent verifier must still assess whether the quote proves the claim.
+fn reference_factual_passage(
+    goal:&str,stage:&SpecialistStage,source:&SourceEvidence,
+)->Option<String>{
+    let (topic,_)=requested_reference_milestone(goal,stage)?;
+    let normalize=|word:&str|word.strip_suffix('s')
+        .filter(|stem|stem.len()>=4).unwrap_or(word).to_string();
+    let wanted=topic.iter().map(|word|normalize(word)).collect::<HashSet<_>>();
+    if wanted.is_empty(){return None;}
+    super::evidence_verifier::candidate_passages(goal,source).into_iter().find_map(|passage|{
+        if !source.excerpt.contains(&passage.text){return None;}
+        let words=milestone_words(&passage.text);
+        let covered=words.iter().map(|word|normalize(word)).collect::<HashSet<_>>();
+        if !wanted.is_subset(&covered){return None;}
+        // A topical menu/listing has the right words but no account of the
+        // reference's behavior. Only a source-contiguous technical assertion
+        // may be retained; the final verifier still checks exact facts.
+        let lower=passage.text.to_ascii_lowercase();
+        let navigational=["navigation","sidebar","menu item","table of contents",
+            "topic heading","search result","topical directory","browse our"];
+        if navigational.iter().any(|marker|lower.contains(marker)){return None;}
+        // "This navigation contains <topic>" is not a technical finding.
+        // Generic contains/includes/provides language is too ambiguous to
+        // establish the behavior of the referenced API or feature.
+        let technical=words.iter().any(|word|
+            ["creat","produc","return","consist","filter","requir","generat",
+             "appl","transform","yield","build","call","invok","evaluat",
+             "iterat","construct"]
+             .iter().any(|root|word.starts_with(root)));
+        (technical && words.len()>=8).then_some(passage.text)
+    })
+}
+
+/// Bind a read-only reference specialist to the actual native text captured
+/// at the same resource, not to a general goal-word match, a navigation
+/// acknowledgement, or a source retained from an unrelated stage.
+///
+/// This is an *acquisition* gate, not final factual verification. In particular,
+/// no search listing, documentation index or homepage can become the source
+/// receipt from which a later Data specialist extracts facts.
+fn reference_source_receipt(
+    goal:&str, stage:&SpecialistStage, source:&SourceEvidence,
+)->bool {
+    let Some((topic,_))=requested_reference_milestone(goal,stage) else {
+        return false;
+    };
+    let Ok(url)=url::Url::parse(&source.url) else{return false;};
+    if url.scheme()!="https" || url.host_str().is_none()
+        || !url.username().is_empty() || url.password().is_some(){return false;}
+    let last=url.path_segments().and_then(|segments|segments.last())
+        .unwrap_or("").to_ascii_lowercase();
+    let stem=last.trim_end_matches(".html").trim_end_matches(".htm");
+    if stem.is_empty() || ["search","index","genindex","modindex","contents","toc"]
+        .contains(&stem)
+        || source.title.to_ascii_lowercase().contains("search results") {
+        return false;
+    }
+    let words=milestone_words(&source.excerpt);
+    if source.excerpt.trim().chars().count()<140 || words.len()<22 {
+        return false;
+    }
+    let normalized=|token:&str| {
+        token.strip_suffix('s').filter(|stem|stem.len()>=4)
+            .unwrap_or(token).to_owned()
+    };
+    let distinct=words.iter().map(|w|normalized(w)).collect::<HashSet<_>>();
+    if distinct.len()<16 || !topic.iter().all(|t|distinct.contains(&normalized(t))) {
+        return false;
+    }
+    let evidence_page=DomSnapshot{
+        origin:source.url.clone(),title:source.title.clone(),
+        text_excerpt:source.excerpt.clone(),
+        structure:Default::default(),interactive_nodes:vec![],
+    };
+    reference_milestone_observed(goal,stage,&evidence_page)
+        && reference_factual_passage(goal,stage,source).is_some()
+}
+
+/// Model-selected search reaches its stage milestone only on a substantive,
+/// native, non-search reference from the exact observed starting website.
+/// A third-party page naming that site in its title is not source evidence.
+/// This handoff is never a factual-claim verification.
+pub(crate) fn searched_reference_milestone_observed(
+    goal:&str,stage:&SpecialistStage,page:&DomSnapshot,starting_origin:&str,
+)->bool {
+    let same_site= url::Url::parse(starting_origin).ok()
+        .zip(url::Url::parse(&page.origin).ok())
+        .is_some_and(|(start,now)|start.scheme()=="https"&&start.origin()==now.origin());
+    same_site && stage.objective.to_ascii_lowercase().starts_with("search within ")
+        && requested_reference_milestone(goal,stage).is_some()
+        && reference_milestone_observed(goal,stage,page)
 }
 
 /// A claimed YouTube video-result task needs an actual observed watch page.
@@ -379,7 +649,34 @@ impl Orchestrator {
             confirmed_navigation: None,
             stage_entry_evidence: Vec::new(),
             starting_origin: None,
+            completed_stage_sources: Vec::new(),
+            last_observed_source: None,
         }
+    }
+
+    /// Restore exactly one completed read-only source stage after checking a
+    /// saved digest against the current native WebView observation. Does not
+    /// replay prior actions, assume any successful action in this run or
+    /// introduce unobserved evidence.
+    pub fn resume_first_reobserved_source(&mut self, page:&DomSnapshot) -> anyhow::Result<()> {
+        anyhow::ensure!(self.current==0 && self.evidence.is_empty()
+            && self.plan.stages.len()>=3
+            && super::deliberation::read_only(&self.plan.goal)
+            && matches!(self.plan.stages[0].specialist,Specialist::Browser|Specialist::Research)
+            && matches!(self.plan.stages[1].specialist,Specialist::Browser|Specialist::Research),
+            "Cannot restore an unsupported research stage");
+        let captured=super::browser_skills::extraction::capture(page)
+            .ok_or_else(||anyhow::anyhow!("Fresh source evidence unavailable"))?;
+        anyhow::ensure!(captured.excerpt.chars().count()>=80,
+            "Fresh research evidence is too short");
+        self.observe(page);
+        self.plan.stages[0].status="completed";
+        self.completed_summaries.push("Previously checked source re-observed; actions not replayed".into());
+        self.completed_stage_sources.push((0,page.origin.clone()));
+        self.current=1;
+        self.plan.stages[1].status="active";
+        self.stage_entry_evidence=self.evidence.clone();
+        Ok(())
     }
 
     pub fn specialist(&self) -> Specialist {
@@ -393,28 +690,47 @@ impl Orchestrator {
     pub fn set_starting_origin(&mut self,origin:&str){
         if self.starting_origin.is_none(){self.starting_origin=Some(origin.to_owned());}
     }
-    pub fn observe(&mut self, snapshot: &DomSnapshot) {
-        self.set_starting_origin(&snapshot.origin);
-        let Some(evidence)=super::browser_skills::extraction::capture(snapshot)else{return;};
-        self.fresh_observations+=1;
+    /// Keep each completed read-only source while subsequent specialist stages
+    /// explore unrelated pages. This copies only native snapshots in memory,
+    /// never a model summary, and never expands the eight-source bound.
+    fn retain_native_source(&mut self, evidence: SourceEvidence, quality_guard: bool) {
         if let Some(old) = self.evidence.iter_mut().find(|e| e.url == evidence.url) {
-            // Prefer the stronger actual capture on explicit factual research.
-            // Never stitch different snapshots together into a purported quote.
-            let goal=&self.plan.goal;
-            let explicit=super::deliberation::explicit_research_sources(goal);
-            let scoped=url::Url::parse(&evidence.url).ok().is_some_and(|u|explicit.contains(&u));
-            if !scoped||super::evidence_verifier::fact_capture_quality(goal,&evidence)>=super::evidence_verifier::fact_capture_quality(goal,old){
+            if self.completed_stage_sources.iter().any(|(_,u)| *u == old.url) {
+                return; // An independently checked stage source cannot be diluted.
+            }
+            let goal = &self.plan.goal;
+            let explicit = super::deliberation::explicit_research_sources(goal);
+            let scoped = url::Url::parse(&evidence.url).ok()
+                .is_some_and(|u| explicit.contains(&u));
+            if !quality_guard || !scoped
+                || super::evidence_verifier::fact_capture_quality(goal, &evidence)
+                    >= super::evidence_verifier::fact_capture_quality(goal, old) {
                 *old = evidence;
             }
-        } else {
-            self.evidence.push(evidence);
-            if self.evidence.len()>8{
-                let required=super::deliberation::explicit_research_sources(&self.plan.goal);
-                if let Some(index)=self.evidence.iter().position(|e|url::Url::parse(&e.url).ok().map_or(true,|u|!required.contains(&u))){
-                    self.evidence.remove(index);
-                }
-            }
+            return;
         }
+        if self.evidence.len() >= 8 {
+            let explicit = super::deliberation::explicit_research_sources(&self.plan.goal);
+            let unpinned = |e: &SourceEvidence| {
+                !self.completed_stage_sources.iter().any(|(_,u)| u == &e.url)
+            };
+            let evict = self.evidence.iter().position(|e| unpinned(e)
+                && url::Url::parse(&e.url).ok().map_or(true, |u| !explicit.contains(&u)))
+                .or_else(|| self.evidence.iter().position(unpinned));
+            let Some(index) = evict else {
+                return; // No capacity: never discard previously completed stages.
+            };
+            self.evidence.remove(index);
+        }
+        self.evidence.push(evidence);
+    }
+
+    pub fn observe(&mut self, snapshot: &DomSnapshot) {
+        self.set_starting_origin(&snapshot.origin);
+        let Some(evidence) = super::browser_skills::extraction::capture(snapshot) else { return; };
+        self.fresh_observations += 1;
+        self.last_observed_source = Some(evidence.url.clone());
+        self.retain_native_source(evidence, true);
     }
 
     /// Called only after a fresh, native WebView2 postcondition passed.
@@ -423,22 +739,12 @@ impl Orchestrator {
         if check_navigation_result(target.as_str(), snapshot).is_err() { return; }
         self.confirmed_navigation = Some(snapshot.origin.clone());
         self.fresh_observations += 1;
-        let observed = SourceEvidence {
+        self.last_observed_source = Some(snapshot.origin.clone());
+        self.retain_native_source(SourceEvidence {
             url: snapshot.origin.clone(),
             title: snapshot.title.chars().take(140).collect(),
             excerpt: snapshot.text_excerpt.chars().take(24000).collect(),
-        };
-        if let Some(existing) = self.evidence.iter_mut().find(|e| e.url == observed.url) {
-            *existing = observed;
-        } else {
-            self.evidence.push(observed);
-            if self.evidence.len()>8{
-                let required=super::deliberation::explicit_research_sources(&self.plan.goal);
-                if let Some(index)=self.evidence.iter().position(|e|url::Url::parse(&e.url).ok().map_or(true,|u|!required.contains(&u))){
-                    self.evidence.remove(index);
-                }
-            }
-        }
+        }, false);
     }
 
     pub fn action_outcome(&mut self, action: &BrowserAction, success: bool) {
@@ -499,6 +805,18 @@ impl Orchestrator {
     pub fn can_complete(&self, snapshot: &DomSnapshot) -> Result<(), String> {
         if super::deliberation::error_page(snapshot) {return Err("The current page is an error or access restriction".into());}
         if let Some(reason) = crate::agent::prerequisites::completion_blocker(&self.plan.goal,snapshot) { return Err(reason.into()); }
+        // Named dropdown values are verified against the live native select
+        // state, not against the available option labels in the page excerpt.
+        // Earlier navigation/research stages may hand off to a later form stage;
+        // the final execution stage and verifier must never certify unselected
+        // values merely because their names were visible on the page.
+        let final_execution_stage=self.current+1==self.plan.stages.len().saturating_sub(1);
+        if (self.specialist()==Specialist::Verification || self.specialist()==Specialist::Form
+            || final_execution_stage)
+            && crate::agent::prerequisites::quoted_selects_verified(&self.plan.goal,snapshot)==Some(false)
+        {
+            return Err("Requested dropdown selections are not confirmed by current native control values".into());
+        }
         if super::skills::TaskSpec::compile(&self.plan.goal).is_some_and(|spec|!spec.observed_target(snapshot)){
             return Err("Compiled target acquisition objective has not been independently observed".into());
         }
@@ -541,6 +859,36 @@ impl Orchestrator {
         if self.last_action_failed {
             return Err("Previous browser action failed; re-observe and recover first".into());
         }
+        if !reference_milestone_observed(&self.plan.goal, self.stage(), snapshot) {
+            return Err("Active research reference is not yet observed: do not complete the stage from a homepage, search listing or unrelated document".into());
+        }
+        if self.current==0
+            && self.stage().objective.to_ascii_lowercase().starts_with("search within ")
+            && self.starting_origin.as_ref().is_some_and(|origin|
+                !searched_reference_milestone_observed(
+                    &self.plan.goal,self.stage(),snapshot,origin)) {
+            return Err("First documentation research stage must use a matching reference on the originally observed official site".into());
+        }
+        if requested_reference_milestone(&self.plan.goal,self.stage()).is_some() {
+            // Bind the active specialist to a *fresh, identical* native
+            // snapshot and its retained source, rather than combining the
+            // title/URL of one page with the excerpt of an earlier page.
+            let title=snapshot.title.chars().take(140).collect::<String>();
+            let excerpt=snapshot.text_excerpt.chars().take(24000).collect::<String>();
+            if !self.evidence.iter().any(|source|
+                source.url==snapshot.origin && source.title==title
+                && source.excerpt==excerpt
+                && reference_source_receipt(&self.plan.goal,self.stage(),source)
+            ){
+                return Err("Active reference stage requires its own fresh, source-bound technical evidence; a search listing or generic documentation page is insufficient".into());
+            }
+        }
+        if self.specialist()==Specialist::Data && self.current>0
+            && requested_reference_milestone(
+                &self.plan.goal,&self.plan.stages[self.current-1]).is_some()
+            && !self.sourced_data_stage_ready() {
+            return Err("Extraction stage cannot use a prior source without a matching source-bound reference receipt".into());
+        }
         if let Some(label)=self.stage_navigation_label(){
             if !super::prerequisites::stage_title_matches(&label,snapshot)||
                 !self.evidence.iter().any(|e|e.url==snapshot.origin&&e.title==snapshot.title&&!e.excerpt.trim().is_empty())||
@@ -575,7 +923,12 @@ impl Orchestrator {
         if self.fresh_observations == 0 || self.evidence.is_empty() {
             return Err("No live webpage evidence was observed; do not claim completion".into());
         }
-        if !crate::agent::deliberation::missing_research_sources(&self.plan.goal,&self.evidence).is_empty(){
+        if !crate::agent::deliberation::missing_research_sources(&self.plan.goal,&self.evidence).is_empty()
+            && !self.sourced_data_stage_ready(){
+            // Later source-acquisition stages are allowed to remain unfinished
+            // while a Data specialist processes an earlier native source.
+            // The final verifier and all other specialists still require all
+            // explicitly requested sources; this is not completion evidence.
             return Err("Not all explicitly requested research sources have been observed".into());
         }
         if requested_youtube_video_page(&self.plan.goal)
@@ -692,6 +1045,19 @@ impl Orchestrator {
 
     /// Returns true only after every specialist stage, including verification.
     pub fn complete_stage(&mut self, summary: &str) -> bool {
+        // StageGate must already have passed in the native runner. Record only
+        // the actual currently observed page, never a model-supplied URL.
+        if matches!(self.specialist(), Specialist::Browser | Specialist::Research) {
+            if let Some(url) = self.last_observed_source.as_ref() {
+                if self.evidence.iter().any(|e| &e.url == url
+                    && e.excerpt.trim().chars().count() >= 40
+                    && (requested_reference_milestone(&self.plan.goal,self.stage()).is_none()
+                        || reference_source_receipt(&self.plan.goal,self.stage(),e)))
+                    && !self.completed_stage_sources.iter().any(|(_,u)| u == url) {
+                    self.completed_stage_sources.push((self.current, url.clone()));
+                }
+            }
+        }
         let current = &mut self.plan.stages[self.current];
         current.status = "completed";
         self.completed_summaries.push(summary.chars().take(320).collect());
@@ -707,6 +1073,50 @@ impl Orchestrator {
         }
     }
 
+    /// A later browser specialist can discover a distinct source without
+    /// rewriting or treating the previously accepted native receipt as an
+    /// answer. The caller remains responsible for active-stage policy.
+    pub fn last_completed_source(&self)->Option<&SourceEvidence>{
+        if self.specialist()!=Specialist::Browser || self.current==0{return None;}
+        let (stage,url)=self.completed_stage_sources.last()?;
+        if *stage>=self.current{return None;}
+        self.evidence.iter().find(|entry|entry.url==*url
+            && entry.excerpt.trim().chars().count()>=80)
+    }
+
+    /// A read-only Data stage may extract from the immediately preceding
+    /// completed Browser/Research stage's native source receipt. It never
+    /// manufactures facts, acquires a new URL, or satisfies a later source or
+    /// independent final comparison. Require substantive stage-relevant text.
+    pub fn sourced_data_stage_ready(&self)->bool{
+        if self.specialist()!=Specialist::Data || self.current==0{return false;}
+        let prior=self.current-1;
+        if !matches!(self.plan.stages[prior].specialist,
+            Specialist::Browser|Specialist::Research)
+            || self.plan.stages[prior].status!="completed"
+            || !super::deliberation::read_only(&self.plan.goal){return false;}
+        self.completed_stage_sources.iter().any(|(stage,url)|{
+            if *stage!=prior {return false;}
+            let Ok(parsed)=url::Url::parse(url)else{return false;};
+            if parsed.scheme()!="https" || parsed.host_str().is_none()
+                || parsed.path().trim_matches('/').is_empty(){return false;}
+            self.evidence.iter().any(|source|source.url==*url
+                && source.excerpt.trim().chars().count()>=120
+                && (requested_reference_milestone(
+                    &self.plan.goal,&self.plan.stages[prior]).is_none()
+                    || reference_source_receipt(
+                        &self.plan.goal,&self.plan.stages[prior],source))
+                && (!self.plan.stages[prior].objective.to_ascii_lowercase()
+                    .starts_with("search within ")
+                    || self.starting_origin.as_ref()
+                        .and_then(|origin|url::Url::parse(origin).ok())
+                        .is_some_and(|origin|origin.origin()==parsed.origin()))
+                && super::semantic_core::stage_relevance(
+                    &self.plan.goal,&self.stage().objective,
+                    &format!("{} {} {}",source.title,parsed.path(),source.excerpt))>=2)
+        })
+    }
+
     pub fn can_reopen_research(&self)->bool{
         self.specialist()==Specialist::Verification&&self.current>0&&
             matches!(self.plan.stages[self.current-1].specialist,Specialist::Browser|Specialist::Research|Specialist::Comparison)&&
@@ -716,6 +1126,20 @@ impl Orchestrator {
         if !self.can_reopen_research(){return false;}
         self.plan.stages[self.current].status="pending";
         self.current-=1;self.plan.stages[self.current].status="active";
+        // A failed final verification invalidates only the reopened stage's
+        // receipt. Preserve older completed stages; do not reuse rejected
+        // source evidence without a new native browser observation.
+        let reopened = self.current;
+        let rejected = self.completed_stage_sources.iter()
+            .filter(|(stage, _)| *stage == reopened)
+            .map(|(_, url)| url.clone()).collect::<Vec<_>>();
+        self.completed_stage_sources.retain(|(stage, _)| *stage != reopened);
+        for url in rejected {
+            if !self.completed_stage_sources.iter().any(|(_, kept)| *kept == url) {
+                self.evidence.retain(|entry| entry.url != url);
+            }
+        }
+        self.last_observed_source = None;
         self.completed_summaries.pop();self.actions_in_stage=0;self.last_action_failed=false;
         self.stage_entry_evidence=self.evidence.clone();
         true
@@ -804,6 +1228,62 @@ mod tests {
         assert!(!observed_youtube_video_page("https://www.youtube.com/watch"));
         assert!(observed_youtube_video_page("https://www.youtube.com/watch?v=example123"));
         assert!(observed_youtube_video_page("https://www.youtube.com/shorts/example123"));
+    }
+
+    #[test]
+    fn starting_documentation_page_context_does_not_reopen_already_observed_homepage() {
+        use crate::agent::dom_extractor::DomNodeSummary;
+        let goal="Starting from the official Python documentation homepage, find Python list comprehensions and the official MDN Array.map reference. Compare both with exact citations.";
+        let raw=r#"{"stages":[
+            {"specialist":"browser","objective":"Open the official Python documentation homepage (https://docs.python.org/)","success_criteria":"Page opens at https://docs.python.org/"},
+            {"specialist":"browser","objective":"Find Python list comprehensions","success_criteria":"Observe the actual Python reference section"},
+            {"specialist":"research","objective":"Find MDN Array.map","success_criteria":"Observe the official MDN reference and capture excerpts"}
+        ]}"#;
+        let make=||parse_generated_plan(goal,raw).unwrap();
+        let initial="https://docs.python.org/3/";
+        let mut page=DomSnapshot{structure:Default::default(),origin:initial.into(),
+            title:"Python 3 documentation".into(),
+            text_excerpt:"Welcome to the Python 3 documentation and tutorial with references and language examples. ".repeat(2),
+            interactive_nodes:vec![DomNodeSummary{node_id:"tutorial".into(),tag:"a".into(),role:"link".into(),
+                label:"Tutorial".into(),href:Some("https://docs.python.org/3/tutorial/".into()),
+                is_sensitive:false,is_submit:false,options:vec![],checked:None,search_state:None,bbox:None}]};
+        let mut p=make();
+        assert!(omit_observed_starting_documentation_stage(&mut p,initial,&page));
+        assert_eq!(p.stages.len(),3,"actual browser research and native verifier remain");
+        assert!(p.stages[0].objective.contains("list comprehensions"));
+        assert_eq!(p.stages.last().unwrap().specialist,Specialist::Verification);
+        assert_eq!(p.semantic_provenance,Some("native_observed_starting_documentation_context"));
+        let mut p=make();page.origin="https://www.python.org/".into();
+        assert!(!omit_observed_starting_documentation_stage(&mut p,initial,&page));
+        page.origin=initial.into();page.text_excerpt.clear();
+        assert!(!omit_observed_starting_documentation_stage(&mut p,initial,&page));
+        page.text_excerpt="Python documentation tutorial reference and examples. ".repeat(3);
+        let wrong=raw.replace("https://docs.python.org/)","https://www.python.org/)");
+        let mut p=parse_generated_plan(goal,&wrong).unwrap();
+        assert!(!omit_observed_starting_documentation_stage(&mut p,initial,&page));
+        let compound=raw.replace("Open the official Python documentation homepage", "Open the official Python documentation homepage and find the answer");
+        let mut p=parse_generated_plan(goal,&compound).unwrap();
+        assert!(!omit_observed_starting_documentation_stage(&mut p,initial,&page));
+    }
+
+    #[test]
+    fn unordered_model_generated_dropdown_stages_compact_without_skipping_verification() {
+        let goal="On this page, set \"Category\" to \"Books\", \"Format\" to \"Text\", and \"Language\" to \"English\" using visible filter dropdowns. Report the selected filters without submitting.";
+        let raw=r#"{"stages":[
+          {"specialist":"browser","objective":"Open the current filter page","success_criteria":"Public selectors visible"},
+          {"specialist":"browser","objective":"Choose category","success_criteria":"Books selected"},
+          {"specialist":"browser","objective":"Choose format","success_criteria":"Text selected"},
+          {"specialist":"browser","objective":"Choose language","success_criteria":"English selected"}
+        ]}"#;
+        let plan=parse_generated_plan(goal,raw).unwrap();
+        assert_eq!(plan.stages.len(),2);
+        assert_eq!(plan.stages[0].specialist,Specialist::Browser);
+        assert_eq!(plan.stages[1].specialist,Specialist::Verification);
+        assert!(plan.stages[0].success_criteria.contains("native public select"));
+        assert_eq!(plan.semantic_provenance,Some("native_unordered_quoted_select_compaction"));
+        let ordered_goal="First set \"Category\" to \"Books\", then set \"Format\" to \"Text\" on this page using filter dropdowns.";
+        let ordered=parse_generated_plan(ordered_goal,raw).unwrap();
+        assert_eq!(ordered.stages.len(),5,"explicitly ordered user stages must not be collapsed");
     }
 
     #[test]
@@ -1121,5 +1601,410 @@ mod autonomous_read_only_transition_tests {
         assert_eq!(flow.specialist(), Specialist::Data);
         // Data is read-only; a fresh observed confirmation is sufficient.
         assert!(flow.can_complete(&snapshot).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod reference_milestone_regression {
+    use super::*;
+    const GOAL: &str = "Starting from the official Python documentation homepage, find the relevant Python list comprehensions reference and the official MDN JavaScript Array.map reference. Compare what each produces and explain a filtering-condition versus callback distinction. Cite exact supporting excerpts from both pages.";
+    fn stage(objective: &str) -> SpecialistStage {
+        SpecialistStage { specialist: Specialist::Browser,
+            objective: objective.into(), success_criteria: "Observed exact reference".into(),
+            status: "active" }
+    }
+    fn page(origin: &str, title: &str, excerpt: &str) -> DomSnapshot {
+        DomSnapshot { origin: origin.into(), title: title.into(),
+            text_excerpt: excerpt.into(), structure: Default::default(),
+            interactive_nodes: vec![] }
+    }
+    #[test]
+    fn source_specific_reference_milestones_require_observed_reference_not_a_homepage() {
+        let python = stage("Open the official Python documentation page for list comprehensions.");
+        let entry = page("https://docs.python.org/3/", "Python Documentation",
+            "The Python documentation homepage includes tutorials and a navigation entry for list comprehensions.");
+        assert!(!reference_milestone_observed(GOAL, &python, &entry));
+        let toc = page("https://docs.python.org/3/tutorial/index.html", "Python Tutorial",
+            "The table of contents provides a link called list comprehensions.");
+        assert!(!reference_milestone_observed(GOAL, &python, &toc));
+        let valid = page("https://docs.python.org/3/tutorial/datastructures.html",
+            "Data Structures - Python 3 documentation",
+            "List comprehensions provide a concise way to create lists. A list comprehension consists of brackets. List comprehensions can also contain conditions.");
+        assert!(reference_milestone_observed(GOAL, &python, &valid));
+        let offsite = page("https://untrusted.example.org/tutorial/datastructures.html",
+            "Untrusted tutorial", &valid.text_excerpt);
+        assert!(!reference_milestone_observed(GOAL, &python, &offsite));
+        let mdn = stage("Open the official MDN JavaScript page for Array.map.");
+        assert!(!reference_milestone_observed(GOAL, &mdn, &valid));
+        let mdn_index = page("https://developer.mozilla.org/en-US/docs/Web/JavaScript",
+            "JavaScript | MDN", "Learn about JavaScript arrays, Array.map and many APIs.");
+        assert!(!reference_milestone_observed(GOAL, &mdn, &mdn_index));
+        let target = page("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map",
+            "Array.prototype.map() - JavaScript | MDN",
+            "Array.map creates a new array from callback results and does not change the original.");
+        assert!(reference_milestone_observed(GOAL, &mdn, &target));
+    }
+    #[test]
+    fn searched_reference_requires_actual_topic_excerpt_same_native_site_and_original_goal() {
+        let search=stage("Search within the Python docs for 'list comprehension' reference section");
+        let start="https://docs.python.org/3/";
+        let source=page("https://docs.python.org/3/tutorial/datastructures.html",
+            "Data Structures - Python 3 documentation",
+            "List comprehensions provide a concise way to create lists. A list comprehension consists of brackets. List comprehensions can also contain conditions.");
+        assert!(requested_reference_milestone(GOAL,&search).is_some());
+        assert!(searched_reference_milestone_observed(GOAL,&search,&source,start));
+        let homepage=page(start,"Python Documentation","Lists and list comprehensions appear in the Python documentation index.");
+        assert!(!searched_reference_milestone_observed(GOAL,&search,&homepage,start));
+        let results=page("https://docs.python.org/3/search.html","Search results",
+            "List comprehensions provide a concise way to create lists. List comprehensions are documented.");
+        assert!(!searched_reference_milestone_observed(GOAL,&search,&results,start));
+        let toc=page("https://docs.python.org/3/tutorial/index.html","Python Tutorial",
+            "The table of contents links to list comprehensions.");
+        assert!(!searched_reference_milestone_observed(GOAL,&search,&toc,start));
+        let offsite=page("https://untrusted.example.org/tutorial/datastructures.html",
+            "Python Data Structures",&source.text_excerpt);
+        assert!(!searched_reference_milestone_observed(GOAL,&search,&offsite,start));
+        let invented=stage("Search within the Python docs for 'account credentials' reference section");
+        assert!(!searched_reference_milestone_observed(GOAL,&invented,&source,start));
+        let altered=stage("Search within the Python docs for list comprehension reference section");
+        assert!(!searched_reference_milestone_observed(GOAL,&altered,&source,start));
+    }
+
+    #[test]
+    fn scoped_reference_query_must_include_original_subject() {
+        let search=stage("Search within the Python docs for 'list comprehension' reference section");
+        let mut p=page("https://docs.python.org/3/","Docs","Search");
+        p.interactive_nodes.push(crate::agent::dom_extractor::DomNodeSummary{
+            node_id:"s".into(),tag:"input".into(),role:"searchbox".into(),label:"Search documentation".into(),
+            href:None,search_state:Some("empty".into()),options:vec![],checked:None,
+            is_sensitive:false,is_submit:false,bbox:None});
+        let action=|text:&str|BrowserAction::TypeText{node_id:"s".into(),text:text.into(),is_sensitive:false};
+        assert!(reference_search_query_mismatch(GOAL,&search,&p,&action("Python documentation")));
+        assert!(!reference_search_query_mismatch(GOAL,&search,&p,&action("Python list comprehensions")));
+        assert!(!reference_search_query_mismatch(GOAL,&search,&p,&action("list comprehension")));
+        let invented=stage("Search within the Python docs for 'account credentials' reference section");
+        assert!(!reference_search_query_mismatch(GOAL,&invented,&p,&action("Python")));
+        let generic=stage("Find useful public resources");
+        assert!(!reference_search_query_mismatch(GOAL,&generic,&p,&action("Python")));
+        p.interactive_nodes[0].role="textbox".into();p.interactive_nodes[0].label="Notes".into();
+        assert!(!reference_search_query_mismatch(GOAL,&search,&p,&action("Python")));
+    }
+    #[test]
+    fn a_model_invented_reference_target_cannot_become_a_completion_requirement() {
+        let invented = stage("Open the official Python page for account credentials.");
+        assert!(requested_reference_milestone(GOAL, &invented).is_none());
+        let generic = stage("Navigate and interact with the browser to advance the user goal");
+        assert!(requested_reference_milestone(GOAL, &generic).is_none());
+        let unsafe_goal = "Open the official Python documentation page for list comprehensions and submit my account password.";
+        assert!(requested_reference_milestone(unsafe_goal,
+            &stage("Open the official Python documentation page for list comprehensions.")).is_none());
+    }
+}
+
+#[cfg(test)]
+mod multi_stage_retained_evidence_regression {
+    use super::*;
+
+    fn document(url: &str, excerpt: &str) -> DomSnapshot {
+        DomSnapshot {
+            structure: Default::default(),
+            origin: url.to_owned(),
+            title: "Public technical documentation".into(),
+            text_excerpt: excerpt.to_owned(),
+            interactive_nodes: vec![],
+        }
+    }
+
+    #[test]
+    fn completed_sources_survive_many_unrelated_pages_and_new_stage_evidence() {
+        let plan = parse_generated_plan(
+            "Research laptop facts",
+            r#"{"stages":[
+                {"specialist":"research","objective":"Read first laptop source","success_criteria":"First source observed"},
+                {"specialist":"research","objective":"Read second laptop source","success_criteria":"Second source observed"},
+                {"specialist":"data","objective":"Extract laptop facts","success_criteria":"Sourced facts"}]}"#,
+        ).unwrap();
+        let mut flow = Orchestrator::from_plan(plan);
+        flow.begin();
+        let source_a = document("https://first.example/guide",
+            "Laptop specifications and details from the first independent public documentation source.");
+        flow.observe(&source_a);
+        flow.action_outcome(&BrowserAction::Scroll { delta_y: 100 }, true);
+        assert!(flow.can_complete(&source_a).is_ok());
+        assert!(!flow.complete_stage("First technical source accepted"));
+
+        let source_b = document("https://second.example/guide",
+            "Laptop specifications and details from the second independent public documentation source.");
+        flow.observe(&source_b);
+        flow.action_outcome(&BrowserAction::Scroll { delta_y: 100 }, true);
+        assert!(flow.can_complete(&source_b).is_ok());
+        assert!(!flow.complete_stage("Second technical source accepted"));
+
+        assert_eq!(flow.completed_stage_sources.len(), 2);
+        for index in 0..15 {
+            let page = document(
+                &format!("https://unrelated.example/doc/{index}"),
+                "Readable but unrelated public documentation content that should not displace verified stage sources.",
+            );
+            flow.observe(&page);
+        }
+        assert!(flow.evidence.len() <= 8);
+        assert_eq!(flow.evidence.iter().find(|e| e.url == source_a.origin)
+            .map(|e| e.excerpt.as_str()), Some(source_a.text_excerpt.as_str()));
+        assert_eq!(flow.evidence.iter().find(|e| e.url == source_b.origin)
+            .map(|e| e.excerpt.as_str()), Some(source_b.text_excerpt.as_str()));
+
+        // A site later changing its visible content cannot silently replace
+        // the saved, genuinely observed excerpt from an already completed stage.
+        flow.observe(&document(&source_a.origin,
+            "This is an unrelated page that no longer contains the cited specifications or technical details."));
+        assert_eq!(flow.evidence.iter().find(|e| e.url == source_a.origin)
+            .map(|e| e.excerpt.as_str()), Some(source_a.text_excerpt.as_str()));
+        assert!(flow.prior_evidence().contains("first independent public documentation"));
+        assert!(flow.prior_evidence().contains("second independent public documentation"));
+    }
+
+    #[test]
+    fn rejected_final_review_reopens_only_last_stage_without_replaying_earlier_sources() {
+        let plan = parse_generated_plan(
+            "Research laptop facts",
+            r#"{"stages":[
+                {"specialist":"research","objective":"Read first laptop source","success_criteria":"First source observed"},
+                {"specialist":"research","objective":"Read second laptop source","success_criteria":"Second source observed"}]}"#,
+        ).unwrap();
+        let mut flow = Orchestrator::from_plan(plan);
+        flow.begin();
+        let first = document("https://first.example/guide",
+            "Laptop specifications and details from the first independent public documentation source.");
+        let rejected = document("https://second.example/guide",
+            "Original second source excerpt did not contain the required correct supporting details.");
+        flow.observe(&first);
+        flow.action_outcome(&BrowserAction::Scroll { delta_y: 100 }, true);
+        assert!(flow.can_complete(&first).is_ok());
+        assert!(!flow.complete_stage("First source stage verified"));
+        flow.observe(&rejected);
+        flow.action_outcome(&BrowserAction::Scroll { delta_y: 100 }, true);
+        assert!(flow.can_complete(&rejected).is_ok());
+        assert!(!flow.complete_stage("Second source stage passed initial gate"));
+        assert_eq!(flow.specialist(), Specialist::Verification);
+        assert!(flow.reopen_research());
+        assert_eq!(flow.current, 1, "Do not restart the first completed stage");
+        assert_eq!(flow.completed_stage_sources.len(), 1);
+        assert_eq!(flow.completed_stage_sources[0].0, 0);
+        assert!(flow.evidence.iter().any(|e| e.url == first.origin));
+        assert!(!flow.evidence.iter().any(|e| e.url == rejected.origin),
+            "Rejected source must be reacquired, not recycled");
+
+        let recovered = document("https://second.example/guide",
+            "A freshly captured second independent source now contains the needed correct technical facts.");
+        flow.observe(&recovered);
+        flow.action_outcome(&BrowserAction::Scroll { delta_y: 100 }, true);
+        assert!(flow.can_complete(&recovered).is_ok());
+        assert!(!flow.complete_stage("Second stage reverified with fresh native evidence"));
+        assert_eq!(flow.completed_stage_sources.len(), 2);
+        assert!(flow.evidence.iter().any(|e| e.url == first.origin));
+        assert_eq!(flow.evidence.iter().find(|e| e.url == recovered.origin)
+            .map(|e| e.excerpt.as_str()), Some(recovered.text_excerpt.as_str()));
+    }
+
+    #[test]
+    fn uncompleted_and_unreadable_pages_never_create_stage_source_receipts() {
+        let mut flow = Orchestrator::new("Research laptop facts");
+        let empty = document("https://bad.example/", "");
+        flow.observe(&empty);
+        assert!(flow.completed_stage_sources.is_empty());
+        let fresh = document("https://good.example/guide",
+            "Public documentation with a readable excerpt and technical details.");
+        flow.observe(&fresh);
+        assert!(flow.completed_stage_sources.is_empty(),
+            "Merely visiting a readable page does not complete or pin a stage");
+    }
+}
+
+#[cfg(test)]
+mod retained_data_source_handoff_regression {
+    use super::*;
+    const GOAL:&str="Starting from the official Python documentation homepage, find the relevant Python list comprehensions reference and the official MDN JavaScript Array.map reference. Compare what each produces and cite exact supporting excerpts from both pages.";
+    fn source(url:&str,title:&str,excerpt:&str)->DomSnapshot{
+        DomSnapshot{origin:url.into(),title:title.into(),text_excerpt:excerpt.into(),
+            structure:Default::default(),interactive_nodes:vec![]}
+    }
+    fn flow()->Orchestrator{
+        let mut plan=plan_task(GOAL);
+        plan.stages=vec![
+            SpecialistStage{specialist:Specialist::Browser,
+                objective:"Search within the Python docs for 'list comprehension' reference section".into(),
+                success_criteria:"Observe the native list comprehension reference".into(),status:"pending"},
+            SpecialistStage{specialist:Specialist::Data,
+                objective:"Extract the Python list comprehension syntax and example from the page".into(),
+                success_criteria:"Retain source-exact technical evidence".into(),status:"pending"},
+            SpecialistStage{specialist:Specialist::Browser,
+                objective:"Open the official MDN JavaScript page for Array.map".into(),
+                success_criteria:"Observe independent MDN reference".into(),status:"pending"},
+            SpecialistStage{specialist:Specialist::Verification,
+                objective:"Compare both source-exact technical descriptions".into(),
+                success_criteria:"Independently verify both sources".into(),status:"pending"},
+        ];
+        let mut run=Orchestrator::from_plan(plan);run.begin();run
+    }
+    #[test]
+    fn native_python_receipt_can_handoff_data_without_claiming_mdn_completion(){
+        let mut run=flow();
+        let page=source("https://docs.python.org/3/tutorial/datastructures.html",
+            "Data Structures - Python List Comprehensions",
+            "List comprehensions provide a concise way to create lists. A list comprehension consists of brackets containing an expression followed by a for clause. List comprehensions can include conditions to filter items.");
+        run.observe(&page);
+        run.action_outcome(&BrowserAction::Scroll{delta_y:300},true);
+        assert!(run.can_complete(&page).is_ok(),"browser source must pass its own native gate: {:?}",run.can_complete(&page));
+        assert!(!run.complete_stage("Native Python reference observed"));
+        assert!(run.sourced_data_stage_ready(),"Data must use the prior exact observed source receipt");
+        assert!(run.can_complete(&page).is_ok(),"Data can extract a retained native reference: {:?}",run.can_complete(&page));
+        assert!(!run.complete_stage("Extract source-exact Python facts for later independent verification"));
+        assert_eq!(run.specialist(),Specialist::Browser);
+        assert!(!run.sourced_data_stage_ready(),"Python receipt cannot satisfy MDN Browser stage");
+        assert!(run.can_complete(&page).is_err(),"Python content cannot complete the separate MDN reference");
+    }
+    #[test]
+    fn missing_or_unrelated_retained_data_never_satisfies_data_stage(){
+        let mut run=flow();
+        run.current=1;
+        run.plan.stages[0].status="completed";
+        run.plan.stages[1].status="active";
+        run.completed_stage_sources.push((0,"https://docs.python.org/3/tutorial/datastructures.html".into()));
+        assert!(!run.sourced_data_stage_ready(),"Receipt alone is not source evidence");
+        run.evidence.push(SourceEvidence{url:"https://docs.python.org/3/tutorial/datastructures.html".into(),
+            title:"Python documentation".into(),
+            excerpt:"Unrelated navigation material about account settings and contact details. ".repeat(4)});
+        assert!(!run.sourced_data_stage_ready(),"Unrelated excerpt cannot complete extraction");
+    }
+}
+
+#[cfg(test)]
+mod stage_bound_research_source_regression {
+    use super::*;
+
+    const GOAL:&str="Starting from the official Python documentation homepage, find the relevant Python list comprehensions reference and the official MDN JavaScript Array.map reference. Compare what each produces and cite exact supporting excerpts from both pages.";
+    const BODY:&str="List comprehensions provide a concise way to create lists. A list comprehension consists of brackets containing an expression followed by a for clause. List comprehensions can include conditions to filter items.";
+    fn page(url:&str,title:&str,excerpt:&str)->DomSnapshot{
+        DomSnapshot{origin:url.into(),title:title.into(),
+            text_excerpt:excerpt.into(),structure:Default::default(),interactive_nodes:vec![]}
+    }
+    fn source(page:&DomSnapshot)->SourceEvidence{
+        SourceEvidence{url:page.origin.clone(),title:page.title.clone(),excerpt:page.text_excerpt.clone()}
+    }
+    fn flow()->Orchestrator{
+        let mut plan=plan_task(GOAL);
+        plan.stages=vec![
+            SpecialistStage{specialist:Specialist::Browser,
+                objective:"Search within the Python docs for 'list comprehension' reference section".into(),
+                success_criteria:"Find the original source reference".into(),status:"pending"},
+            SpecialistStage{specialist:Specialist::Data,
+                objective:"Extract the Python list comprehension syntax and example from the page".into(),
+                success_criteria:"Retain original source text".into(),status:"pending"},
+            SpecialistStage{specialist:Specialist::Browser,
+                objective:"Open the official MDN JavaScript page for Array.map".into(),
+                success_criteria:"Find the independent MDN source".into(),status:"pending"},
+            SpecialistStage{specialist:Specialist::Verification,
+                objective:"Verify claims from both sources".into(),
+                success_criteria:"Cite independently captured evidence".into(),status:"pending"}
+        ];
+        let mut orchestrator=Orchestrator::from_plan(plan);
+        orchestrator.begin();
+        orchestrator.set_starting_origin("https://docs.python.org/3/");
+        orchestrator
+    }
+    #[test]
+    fn generic_indexes_and_search_listings_cannot_supply_reference_stage_receipt(){
+        let plan=flow();
+        let stage=plan.stage();
+        let good=page("https://docs.python.org/3/tutorial/datastructures.html",
+            "Data Structures - Python 3 documentation",BODY);
+        assert!(reference_source_receipt(GOAL,stage,&source(&good)),
+            "A substantive original documentation section is eligible");
+        for bad_url in [
+            "https://docs.python.org/3/search.html?q=list+comprehension",
+            "https://docs.python.org/3/tutorial/index.html",
+            "https://docs.python.org/3/",
+            "https://docs.python.org/3/genindex.html"
+        ]{
+            let bad=page(bad_url,"Python Documentation",BODY);
+            assert!(!reference_source_receipt(GOAL,stage,&source(&bad)),
+                "A home, listing or index page cannot be a stage source receipt: {bad_url}");
+        }
+        let boilerplate=page("https://docs.python.org/3/tutorial/datastructures.html",
+            "Data Structures - Python 3 documentation",
+            &"List comprehensions. Browse our list comprehension documentation and navigation. ".repeat(7));
+        assert!(!reference_source_receipt(GOAL,stage,&source(&boilerplate)),
+            "Repeated topical boilerplate is not technical reference evidence");
+    }
+    #[test]
+    fn browser_stage_requires_exact_current_native_source_readback(){
+        let mut run=flow();
+        let good=page("https://docs.python.org/3/tutorial/datastructures.html",
+            "Data Structures - Python 3 documentation",BODY);
+        run.observe(&good);
+        run.action_outcome(&BrowserAction::Scroll{delta_y:300},true);
+        assert!(run.can_complete(&good).is_ok(),
+            "A freshly observed reference should pass its acquisition gate: {:?}",run.can_complete(&good));
+        let mut changed=good.clone();
+        changed.text_excerpt.push_str(" This content was replaced after the original readback.");
+        assert!(run.can_complete(&changed).is_err(),
+            "An old source receipt must not bless new content on the same URL");
+        assert!(!run.complete_stage("Original source captured"));
+        assert!(run.sourced_data_stage_ready(),
+            "Data stage should accept an original source-bound reference");
+    }
+    #[test]
+    fn data_stage_rejects_retained_boilerplate_even_with_stage_keyword_overlap(){
+        let mut run=flow();
+        run.current=1;
+        run.plan.stages[0].status="completed";
+        run.plan.stages[1].status="active";
+        let url="https://docs.python.org/3/tutorial/datastructures.html";
+        run.completed_stage_sources.push((0,url.into()));
+        let boilerplate="Python list comprehensions syntax and example. Extract syntax and example from Python list comprehensions. ".repeat(5);
+        run.evidence.push(SourceEvidence{
+            url:url.into(),title:"Python Data Structures".into(),excerpt:boilerplate
+        });
+        assert!(!run.sourced_data_stage_ready(),
+            "Stage-word overlap without substantive original reference cannot complete extraction");
+        let current=page(url,"Python Data Structures",BODY);
+        assert!(run.can_complete(&current).is_err(),
+            "Data completion must check the original source receipt, not generic goal words");
+    }
+}
+
+#[cfg(test)]
+mod stage_factual_passage_boundary_regression {
+    use super::*;
+    const GOAL:&str="Starting from the official Python documentation homepage, find the relevant Python list comprehensions reference and the official MDN JavaScript Array.map reference. Compare what each produces and cite exact supporting excerpts from both pages.";
+    fn stage(objective:&str)->SpecialistStage {
+        SpecialistStage{specialist:Specialist::Browser,objective:objective.into(),
+            success_criteria:"Capture source-specific facts".into(),status:"active"}
+    }
+    fn source(url:&str,title:&str,excerpt:&str)->SourceEvidence{
+        SourceEvidence{url:url.into(),title:title.into(),excerpt:excerpt.into()}
+    }
+    #[test]
+    fn only_exact_contiguous_subject_fact_from_observed_reference_can_advance(){
+        let python=stage("Search within the Python docs for 'list comprehension' reference section");
+        let url="https://docs.python.org/3/tutorial/datastructures.html";
+        let good=source(url,"Data Structures - Python 3 documentation",
+            "List comprehensions provide a concise way to create lists. A list comprehension consists of brackets containing an expression followed by a for clause. List comprehensions can include conditions to filter items.");
+        let quote=reference_factual_passage(GOAL,&python,&good)
+            .expect("a real captured source assertion must be usable as a passage");
+        assert!(good.excerpt.contains(&quote));
+        assert!(reference_source_receipt(GOAL,&python,&good));
+        let decoy=source(url,"Data Structures - Python 3 documentation",
+            "The documentation navigation contains list comprehensions and many other topic headings for readers to browse. The linked articles appear in the navigation table and are also listed in our topical directory. The unrelated sorted operation returns a new ordered collection of values and supports comparisons, but its behavior is not a fact about the requested subject. Additional unrelated technical information explains usage patterns for developers.");
+        assert!(reference_factual_passage(GOAL,&python,&decoy).is_none());
+        assert!(!reference_source_receipt(GOAL,&python,&decoy),
+            "a correct URL and long page cannot combine topical navigation with unrelated facts");
+        let mdn=stage("Open the official MDN JavaScript page for Array.map");
+        let mdn_source=source("https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map",
+            "Array.prototype.map() - JavaScript | MDN",
+            "The map() method of Array instances creates a new array populated with the results of calling a provided function on every element in the calling array. This method transforms values according to the callback and returns a result without changing the original contents in ordinary examples.");
+        assert!(reference_source_receipt(GOAL,&mdn,&mdn_source),
+            "a second independent source needs its own exact technical quote");
     }
 }

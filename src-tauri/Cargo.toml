@@ -27,3 +27,4 @@ sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39.1"
+windows-core = "0.62.2"

@@ -110,6 +110,40 @@ pub fn irrelevant_control(goal:&str,page:&DomSnapshot,action:&BrowserAction)->bo
     }
 }
 
+/// A request to cite or quote one explicitly named deep HTTPS source must
+/// not silently become navigation to that site's homepage or an unrelated
+/// sibling page. Descendants and same-page anchors remain eligible. Broader
+/// exploratory goals and root-page requests retain normal navigation rules.
+pub fn outside_requested_source_page(
+    goal: &str, page: &DomSnapshot, action: &BrowserAction,
+) -> bool {
+    let lower = goal.to_ascii_lowercase();
+    if !["cite", "citing", "citation", "quote", "quoted", "passage"]
+        .iter().any(|term|lower.contains(term)) { return false; }
+    let Some(expected) = super::policy::requested_compound_page_entry_url(goal)
+        .filter(|url| url.path() != "/") else { return false };
+    let target = match action {
+        BrowserAction::Navigate { url } => Some(url.as_str()),
+        BrowserAction::Click { node_id, is_submit: false, .. } =>
+            page.interactive_nodes.iter().find(|n| n.node_id == *node_id)
+                .and_then(|n| n.href.as_deref()),
+        _ => None,
+    };
+    let Some(target) = target else { return false };
+    let parsed = url::Url::parse(target).or_else(|_| {
+        url::Url::parse(&page.origin).and_then(|origin| origin.join(target))
+    });
+    let Ok(parsed) = parsed else { return true };
+    if parsed.scheme() != "https" || parsed.origin() != expected.origin() {
+        return true;
+    }
+    let source_path = expected.path().trim_end_matches('/');
+    let destination_path = parsed.path().trim_end_matches('/');
+    destination_path != source_path
+        && !destination_path.strip_prefix(source_path)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
 /// On a named-source research stage, follow only a direct observed HTTPS
 /// link to that brand's canonical-style domain in the active task tab.
 /// Search-result clicks may open an untracked popup in WebView2.
@@ -177,6 +211,86 @@ pub fn observed_official_plan_link(goal:&str,page:&DomSnapshot,stage:usize)->Opt
     let (score,url)=candidates.first()?.clone();
     if candidates.iter().any(|(other_score,other_url)|*other_score==score&&*other_url!=url){return None;}
     Some(BrowserAction::Navigate{url})
+}
+
+/// Resolve a bounded, observed Bing result. This is a candidate URL, never
+/// authorization, an official-site assertion, or proof of navigation.
+#[cfg(test)]
+pub fn bing_result_destination(origin:&str,href:&str)->Option<String>{
+    use base64::{Engine as _,engine::general_purpose::{URL_SAFE_NO_PAD,URL_SAFE,STANDARD_NO_PAD,STANDARD}};
+    if href.len()>8192{return None;}
+    let source=url::Url::parse(origin).ok()?;
+    let link=source.join(href).ok()?;
+    if source.scheme()!="https"||source.host_str()!=Some("www.bing.com")||source.path()!="/search"
+        ||source.port().is_some()||!source.username().is_empty()||source.password().is_some()
+        ||link.origin()!=source.origin()||link.path()!="/ck/a"||!link.username().is_empty()||link.password().is_some(){return None;}
+    let values:Vec<_>=link.query_pairs().filter(|(k,_)|k=="u").map(|(_,v)|v.into_owned()).collect();
+    if values.len()!=1{return None;}
+    let encoded=values[0].strip_prefix("a1")?;
+    if encoded.is_empty()||encoded.len()>4096{return None;}
+    let decoded=URL_SAFE_NO_PAD.decode(encoded).or_else(|_|URL_SAFE.decode(encoded))
+        .or_else(|_|STANDARD_NO_PAD.decode(encoded)).or_else(|_|STANDARD.decode(encoded)).ok()?;
+    let raw=std::str::from_utf8(&decoded).ok()?;
+    if raw.len()>2048||raw.chars().any(|c|c.is_control()||c.is_whitespace()||c=='\\'){return None;}
+    let target=url::Url::parse(raw).ok()?;
+    let host=target.host_str()?;
+    if target.scheme()!="https"||target.port().is_some()||!target.username().is_empty()||target.password().is_some()
+        ||!host.contains('.')||host.ends_with('.')||host.parse::<std::net::IpAddr>().is_ok()
+        ||[".local",".localhost",".internal",".test",".invalid",".onion",".example"].iter().any(|s|host.ends_with(s))
+        ||["bing.com","google.com","duckduckgo.com"].iter().any(|s|host==*s||host.ends_with(&format!(".{s}")))
+        ||target.query().is_some(){return None;}
+    Some(target.to_string())
+}
+/// Read the canonical destination retained by native organic-result capture.
+/// Revalidate the shape in Rust; a DOM map is not a permission grant.
+fn retained_bing_result_destination(page:&DomSnapshot,n:&super::dom_extractor::DomNodeSummary)->Option<String>{
+    let source=url::Url::parse(&page.origin).ok()?;
+    if source.origin().ascii_serialization()!="https://www.bing.com"||source.path()!="/search"{return None;}
+    let href=url::Url::parse(n.href.as_deref()?).ok()?;
+    if href.origin()!=source.origin()||href.path()!="/ck/a"{return None;}
+    let raw=page.structure.bing_result_destinations.get(&n.node_id)?;
+    if raw.len()>2048{return None;}
+    let u=url::Url::parse(raw).ok()?;
+    let host=u.host_str()?;
+    if u.scheme()!="https"||u.port().is_some()||!u.username().is_empty()||u.password().is_some()||u.query().is_some()||u.fragment().is_some()
+        ||!host.contains('.')||host.ends_with('.')||host.parse::<std::net::IpAddr>().is_ok()
+        ||[".local",".localhost",".internal",".test",".invalid",".onion",".example"].iter().any(|s|host.ends_with(s))
+        ||["bing.com","google.com","duckduckgo.com"].iter().any(|s|host==*s||host.ends_with(&format!(".{s}")))
+        ||u.path().split('/').any(|s|matches!(s.to_ascii_lowercase().as_str(),"auth"|"login"|"signin"|"sign-in"|"account"|"checkout"|"payment"|"oauth"|"token"|"password"|"consent")){return None;}
+    Some(u.to_string())
+}
+/// A matching observed anchor may ground a proposed navigation, but may not
+/// grant cross-origin permission. Keep this separate from search discovery.
+pub fn observed_bing_result_matches(goal:&str,page:&DomSnapshot,dest:&str)->bool{
+    super::deliberation::read_only(goal)&&page.interactive_nodes.iter().any(|n|
+        !n.is_sensitive&&!n.is_submit&&n.tag=="a"&&matches!(n.role.as_str(),"a"|"link")
+        &&!unrelated_control(goal,&n.label)&&semantic_core::relevance(goal,&n.label)>=2
+        &&retained_bing_result_destination(page,n).as_deref()==Some(dest))
+}
+/// Translate an already chosen live read-only result; normal navigation
+/// policy and the independent postcondition still run after this conversion.
+pub fn bing_resolution_status(goal:&str,page:&DomSnapshot,action:&BrowserAction)->&'static str{
+    let BrowserAction::Click{node_id,is_submit:false,..}=action else{return "not_readonly_click";};
+    if !super::deliberation::read_only(goal){return "not_readonly_goal";}
+    let mut nodes=page.interactive_nodes.iter().filter(|n|n.node_id==*node_id);
+    let Some(n)=nodes.next() else{return "missing_node";};
+    if nodes.next().is_some(){return "ambiguous_node";}
+    if n.is_sensitive||n.is_submit{return "sensitive_or_submit";}
+    if n.tag!="a"||!matches!(n.role.as_str(),"a"|"link"){return "not_anchor";}
+    if unrelated_control(goal,&n.label)||semantic_core::relevance(goal,&n.label)<2{return "insufficient_relevance";}
+    if !page.structure.bing_result_destinations.contains_key(node_id){return "missing_retained_destination";}
+    if retained_bing_result_destination(page,n).is_none(){return "invalid_retained_destination";}
+    "retained_candidate"
+}
+pub fn resolve_selected_bing_result(goal:&str,page:&DomSnapshot,action:&BrowserAction)->Option<BrowserAction>{
+    let BrowserAction::Click{node_id,is_submit:false,..}=action else{return None;};
+    let mut nodes=page.interactive_nodes.iter().filter(|n|n.node_id==*node_id);
+    let n=nodes.next()?;
+    if nodes.next().is_some()||n.is_sensitive||n.is_submit||n.tag!="a"||!matches!(n.role.as_str(),"a"|"link")
+        ||unrelated_control(goal,&n.label)||semantic_core::relevance(goal,&n.label)<2{return None;}
+    let dest=retained_bing_result_destination(page,n)?;
+    if !observed_bing_result_matches(goal,page,&dest){return None;}
+    Some(BrowserAction::Navigate{url:dest})
 }
 
 /// Decode only a documented read-only public search result redirect.
@@ -314,10 +428,13 @@ pub fn better_observed_link(
         }
         let Some(url)=node.href.as_deref() else {continue};
         let Ok(parsed)=url::Url::parse(url)else{continue};
-        if unrelated_search_vertical(goal,url){continue;}
+        if unrelated_search_vertical(goal,url)
+            || outside_requested_source_page(
+                goal,page,&BrowserAction::Navigate{url:url.to_owned()}
+            ){continue;}
         if parsed.scheme()!="https"||parsed.host_str().is_none()
             || !parsed.username().is_empty()||parsed.password().is_some()
-            || parsed.fragment().is_some(){continue;}
+            || (parsed.fragment().is_some()&&semantic_core::result_context(page,node).is_none()){continue;}
         if super::policy::requested_navigation_url(goal).is_some_and(|u|u.as_str()==url){
             // The explicit destination should have been handled separately.
             continue;
@@ -326,8 +443,10 @@ pub fn better_observed_link(
         if unrelated_control(goal,&material){continue;}
         let topic=semantic_core::relevance(goal,&material) as i32;
         let stage_match=semantic_core::stage_relevance(goal,stage,&material) as i32;
-        if topic==0||stage_match==0{continue;}
-        let score=topic*11+stage_match*14
+        let contextual=semantic_core::reference_result_score(goal,stage,page,node);
+        if contextual.is_some_and(|s|s<80){continue;}
+        if contextual.is_none()&&(topic==0||stage_match==0){continue;}
+        let score=contextual.unwrap_or(topic*11+stage_match*14)
             +if node.bbox.as_ref().is_some_and(|b|b.in_viewport){3}else{0};
         candidates.push((score,node.node_id.clone(),url.to_owned()));
     }
@@ -362,6 +481,22 @@ fn control_state_changed(before:&DomSnapshot,after:&DomSnapshot)->bool{
     summarize(before)!=summarize(after)
 }
 
+/// Pair the dispatched control with a fresh native observation. DOM IDs can
+/// change across SPA rerenders; a semantic fallback is valid only if unique.
+fn observed_control_pair<'a>(
+    before:&'a DomSnapshot,after:&'a DomSnapshot,node_id:&str,
+)->Option<(&'a super::dom_extractor::DomNodeSummary,&'a super::dom_extractor::DomNodeSummary)>{
+    let old=before.interactive_nodes.iter().find(|n|n.node_id==node_id)?;
+    if let Some(new)=after.interactive_nodes.iter().find(|n|n.node_id==node_id){
+        return (old.tag==new.tag && old.role==new.role).then_some((old,new));
+    }
+    let mut candidates=after.interactive_nodes.iter().filter(|n|
+        n.tag==old.tag && n.role==old.role
+        && n.label==old.label && n.href==old.href && !n.is_sensitive);
+    let found=candidates.next()?;
+    candidates.next().is_none().then_some((old,found))
+}
+
 fn visible_topic_advanced(goal:&str,stage:&str,before:&DomSnapshot,after:&DomSnapshot)->bool{
     let score=|p:&DomSnapshot|{
         semantic_core::navigation_relevance(goal,stage,p)
@@ -387,8 +522,12 @@ pub fn effect_observed(
         semantic_core::navigation_relevance(goal,stage,page)
             +semantic_core::relevance(goal,&page.text_excerpt);
     if non_transactional(goal)
-        && topicality(before)>0 && topicality(after)==0
+        && topicality(after)==0
+        && (topicality(before)>0 || before.origin!=after.origin)
         && !matches!(action,BrowserAction::Complete{..}|BrowserAction::Download{..}){
+        // A changed URL is not useful by itself, even when leaving a neutral
+        // start/search page. Keep the native readback for diagnosis, but do
+        // not reset Lucia's stall/recovery budget without topical evidence.
         return false;
     }
     match action {
@@ -402,16 +541,51 @@ pub fn effect_observed(
             after.origin!=before.origin||visible_topic_advanced(goal,stage,before,after)
                 || control_state_changed(before,after)
         }
-        BrowserAction::Click{..}|BrowserAction::PressKey{..}|
-        BrowserAction::TypeText{..}|BrowserAction::SelectOption{..}|
-        BrowserAction::SetChecked{..}|BrowserAction::Scroll{..}=>{
+        BrowserAction::TypeText{node_id,is_sensitive,text}=>{
+            if *is_sensitive {return false;} // Never read back a secret.
+            let Some((old,new))=observed_control_pair(before,after,node_id) else{return false;};
+            if old.is_sensitive||new.is_sensitive{return false;}
+            (old.search_state.as_deref()!=Some("filled")
+                && new.search_state.as_deref()==Some("filled"))
+                // Rich-text editors often expose content only as visible text.
+                || (!text.trim().is_empty() && old.role=="textbox"
+                    && after.text_excerpt.contains(text)
+                    && !before.text_excerpt.contains(text))
+        }
+        BrowserAction::SelectOption{node_id,option_label}=>{
+            let Some((old,new))=observed_control_pair(before,after,node_id) else{return false;};
+            if old.is_sensitive||new.is_sensitive{return false;}
+            let expected=format!("selected_option:{option_label}");
+            new.search_state.as_deref()==Some(expected.as_str())
+                && old.search_state!=new.search_state
+        }
+        BrowserAction::SetChecked{node_id,checked,..}=>{
+            let Some((old,new))=observed_control_pair(before,after,node_id) else{return false;};
+            !old.is_sensitive && !new.is_sensitive && old.checked!=Some(*checked)
+                && new.checked==Some(*checked)
+        }
+        BrowserAction::Scroll{..}=>{
+            before.structure.scroll_y.zip(after.structure.scroll_y)
+                .is_some_and(|(old,new)|old!=new)
+        }
+        BrowserAction::Click{node_id,..}|BrowserAction::PressKey{node_id,..}=>{
             if unrelated_control(goal,&after.title){return false;}
             let url_or_title=before.origin!=after.origin||before.title!=after.title;
-            let controls=control_state_changed(before,after);
-            let excerpt=before.text_excerpt!=after.text_excerpt;
-            // Acknowledged clicks with no observable effect do not reset the
-            // stall budget. A live, changing field or result list does.
-            url_or_title||controls||excerpt
+            let target_changed=observed_control_pair(before,after,node_id)
+                .is_some_and(|(old,new)|old.search_state!=new.search_state
+                    ||old.checked!=new.checked||old.options!=new.options);
+            let new_relevant_control=after.interactive_nodes.iter().any(|new|
+                !new.is_sensitive && !before.interactive_nodes.iter().any(|old|
+                    old.tag==new.tag && old.role==new.role
+                    && old.label==new.label && old.href==new.href)
+                && (super::semantic_core::relevance(goal,&new.label)>0
+                    || matches!(new.role.as_str(),"option"|"dialog"|"alertdialog")));
+            let dialog_closed=before.text_excerpt.starts_with("Active dialog:")
+                && !after.text_excerpt.starts_with("Active dialog:");
+            // An ad/timer repaint or change to an unrelated existing control
+            // does not establish the dispatched click or key had an effect.
+            url_or_title||target_changed||new_relevant_control||dialog_closed
+                ||visible_topic_advanced(goal,stage,before,after)
         }
     }
 }
@@ -462,6 +636,46 @@ mod tests{
         assert!(!irrelevant_control("Find attractions on a map",&p,&action));
     }
     #[test]
+    fn bing_result_resolves_only_observed_public_https_and_preserves_policy(){
+        use base64::{Engine as _,engine::general_purpose::URL_SAFE_NO_PAD};
+        let wrap=|u:&str|format!("https://www.bing.com/ck/a?u=a1{}",URL_SAFE_NO_PAD.encode(u));
+        let origin="https://www.bing.com/search?q=rust+pattern+matching";
+        let dest="https://doc.rust-lang.org/book/ch18-03-pattern-syntax.html";
+        let href=wrap(dest);
+        assert_eq!(bing_result_destination(origin,&href).as_deref(),Some(dest));
+        for bad in ["http://doc.rust-lang.org/book/","https://127.0.0.1/","https://host.internal/","https://name:pass@doc.rust-lang.org/","https://doc.rust-lang.org/?token=x","https://www.bing.com/ck/a","https://doc.rust-lang.org:8443/"] {
+            assert!(bing_result_destination(origin,&wrap(bad)).is_none(),"{bad}");
+        }
+        assert!(bing_result_destination(origin,&format!("{href}&u=a1YWJj")).is_none());
+        assert!(bing_result_destination("https://www.bing.com/",&href).is_none());
+        assert!(bing_result_destination("https://other.org/search?q=rust",&href).is_none());
+        let mut p=page(vec![node("r","Rust pattern matching reference",Some(&href))]);p.origin=origin.into();
+        let goal="Find Rust pattern matching reference and cite its explanation";
+        let click=BrowserAction::Click{node_id:"r".into(),element_label:"untrusted".into(),is_submit:false};
+        assert_eq!(bing_resolution_status(goal,&p,&click),"missing_retained_destination");
+        assert!(resolve_selected_bing_result(goal,&p,&click).is_none());
+        p.interactive_nodes[0].href=Some("https://www.bing.com/ck/a".into());
+        p.structure.bing_result_destinations.insert("r".into(),dest.into());
+        assert_eq!(bing_resolution_status(goal,&p,&click),"retained_candidate");
+        let nav=resolve_selected_bing_result(goal,&p,&click).expect("observed result");
+        assert!(matches!(&nav,BrowserAction::Navigate{url} if url==dest));
+        assert!(matches!(super::super::policy::evaluate_policy(origin,&nav,&[]).1,super::super::policy::PolicyDecision::RequireApproval{..}));
+        assert!(matches!(super::super::policy::evaluate_policy(origin,&nav,&["example.org".into()]).1,super::super::policy::PolicyDecision::RequireApproval{..}));
+        // Production snapshots redact tracking queries and use the native tag
+        // as role for anchors without an explicit ARIA role.
+        p.interactive_nodes[0].href=Some("https://www.bing.com/ck/a".into());
+        p.interactive_nodes[0].role="a".into();
+        p.structure.bing_result_destinations.clear();
+        assert!(resolve_selected_bing_result(goal,&p,&click).is_none());
+        p.structure.bing_result_destinations.insert("r".into(),dest.into());
+        assert!(matches!(resolve_selected_bing_result(goal,&p,&click),Some(BrowserAction::Navigate{url}) if url==dest));
+        p.structure.bing_result_destinations.insert("r".into(),"https://127.0.0.1/".into());
+        assert!(resolve_selected_bing_result(goal,&p,&click).is_none());
+        p.structure.bing_result_destinations.insert("r".into(),dest.into());
+        p.interactive_nodes[0].is_sensitive=true;
+        assert!(resolve_selected_bing_result(goal,&p,&click).is_none());
+    }
+    #[test]
     fn search_result_redirect_requires_observed_topical_link(){
         let goal="Plan a Sunday outing in Bengaluru. Find family friendly attractions and ticket prices.";
         let p=DomSnapshot{
@@ -498,6 +712,44 @@ mod tests{
         assert!(observed_official_plan_link(goal,&p,0).is_none(),
             "Equally scored distinct official pricing links require disambiguation");
     }
+    #[test]
+    fn explicit_deep_source_never_becomes_a_homepage_or_sibling_navigation() {
+        let goal="Visit https://docs.example.org/learn/accessibility and report one recommendation from that official guide, citing an exact supporting passage.";
+        let mut p=page(vec![
+            node("home","Accessibility home",Some("https://docs.example.org/")),
+            node("wrong","Accessibility overview",Some("https://docs.example.org/learn/accessibility-other")),
+            node("safe","Images tutorial",Some("https://docs.example.org/learn/accessibility/images")),
+            node("hostile","Accessibility guide",Some("https://docs.example.org.evil.test/learn/accessibility")),
+        ]);
+        p.origin="https://docs.example.org/learn/accessibility".into();
+        let navigate=|url:&str|BrowserAction::Navigate{url:url.into()};
+        assert!(outside_requested_source_page(goal,&p,&navigate("https://docs.example.org/")));
+        assert!(outside_requested_source_page(goal,&p,&navigate("https://docs.example.org/learn/accessibility-other")));
+        assert!(outside_requested_source_page(goal,&p,&navigate("https://docs.example.org.evil.test/learn/accessibility")));
+        assert!(!outside_requested_source_page(goal,&p,&navigate("https://docs.example.org/learn/accessibility/")));
+        assert!(!outside_requested_source_page(goal,&p,&navigate("https://docs.example.org/learn/accessibility/images")));
+        assert!(!outside_requested_source_page(goal,&p,&navigate("https://docs.example.org/learn/accessibility?view=compact")));
+        let click=|id:&str|BrowserAction::Click{
+            node_id:id.into(),element_label:"Observed".into(),is_submit:false
+        };
+        assert!(outside_requested_source_page(goal,&p,&click("home")));
+        assert!(outside_requested_source_page(goal,&p,&click("wrong")));
+        assert!(outside_requested_source_page(goal,&p,&click("hostile")));
+        assert!(!outside_requested_source_page(goal,&p,&click("safe")));
+        assert!(!outside_requested_source_page(goal,&p,&BrowserAction::Scroll{delta_y:400}));
+        assert!(!outside_requested_source_page("Visit https://docs.example.org/ and report the title",
+            &p,&navigate("https://docs.example.org/overview")));
+        assert!(!outside_requested_source_page(
+            "Visit https://docs.example.org/learn/accessibility and compare coverage with other news sites",
+            &p,&navigate("https://other.example.org/analysis")));
+        // The semantic link selector must not route to a wrong sibling, even
+        // when its label contains high-overlap words from the user's goal.
+        let proposed=BrowserAction::Scroll{delta_y:300};
+        if let Some(BrowserAction::Navigate{url})=
+            better_observed_link(goal,"Read the requested guide",&p,&proposed,&HashSet::new()){
+            assert!(!outside_requested_source_page(goal,&p,&navigate(&url)));
+        }
+    }
     const GOAL:&str="Find the SQL INSERT command documentation and report its syntax";
     #[test]
     fn never_replace_grounded_native_course_research_with_current_page_link(){
@@ -526,6 +778,21 @@ mod tests{
         let correct=BrowserAction::Click{node_id:"sql".into(),
             element_label:"SQL INSERT syntax reference".into(),is_submit:false};
         assert!(better_observed_link(GOAL,"Locate SQL INSERT syntax",&p,&correct,&HashSet::new()).is_none());
+    }
+    #[test]
+    fn result_snippets_redirect_recovery_to_unique_reference(){
+        let mut p=page(vec![node("release","Release notes",Some("https://unfamiliar.docs.example/whatsnew/1.html")),
+            node("reference","Data model",Some("https://unfamiliar.docs.example/tutorial/model.html"))]);
+        p.origin="https://unfamiliar.docs.example/search.html".into();
+        p.structure.result_contexts.insert("release".into(),"Pattern matching was introduced in this release.".into());
+        p.structure.result_contexts.insert("reference".into(),"Pattern matching selects a branch based on a value.".into());
+        let goal="Find the pattern matching reference in the official Rust documentation";
+        let stage="Search within the Rust docs for 'pattern matching' reference section";
+        let proposed=BrowserAction::Navigate{url:"https://unfamiliar.docs.example/whatsnew/1.html".into()};
+        let candidate=better_observed_link(goal,stage,&p,&proposed,&HashSet::new()).expect("unique observed reference");
+        assert!(matches!(&candidate,BrowserAction::Navigate{url} if url.ends_with("/tutorial/model.html")));
+        let ledger=semantic_core::ObjectiveLedger::new(goal);
+        assert!(crate::agent::objective_gate::check(goal,&p.origin,&p,&ledger,&candidate).is_ok());
     }
     #[test]
     fn abstains_on_ambiguous_results_or_missing_topical_evidence(){
@@ -567,6 +834,35 @@ mod tests{
             "A clearly transactional request stays under the existing approval policy");
     }
     #[test]
+    fn neutral_page_to_irrelevant_page_is_not_goal_progress(){
+        let goal = "Find the SQL INSERT command documentation and report its syntax";
+        let before = DomSnapshot {
+            origin: "https://search.example.org/".into(),
+            title: "Search".into(),
+            text_excerpt: "Welcome.".into(),
+            structure: Default::default(),
+            interactive_nodes: vec![]
+        };
+        let after = DomSnapshot {
+            origin: "https://another.example.org/company".into(),
+            title: "Company homepage".into(),
+            text_excerpt: "Welcome to the company!".into(),
+            ..before.clone()
+        };
+        let action = BrowserAction::Click {
+            node_id: "observed:about".into(), element_label: "About".into(),
+            is_submit: false
+        };
+        assert!(!effect_observed(goal, "Locate SQL INSERT", &before, &after, &action));
+        let relevant = DomSnapshot {
+            origin: "https://docs.example.org/sql/insert".into(),
+            title: "SQL INSERT syntax".into(),
+            text_excerpt: "SQL INSERT syntax and examples".into(),
+            ..before.clone()
+        };
+        assert!(effect_observed(goal, "Locate SQL INSERT", &before, &relevant, &action));
+    }
+    #[test]
     fn acknowledged_action_without_observed_change_is_not_progress(){
         let p=page(vec![node("sql","SQL INSERT",Some("https://unfamiliar.docs.example/insert"))]);
         let click=BrowserAction::Click{node_id:"sql".into(),element_label:"SQL INSERT".into(),is_submit:false};
@@ -589,5 +885,60 @@ mod tests{
             interactive_nodes:vec![],..p.clone()};
         assert!(!effect_observed(GOAL,"Locate SQL INSERT",&p,&unrelated,&click),
             "Changing the URL to an unrelated page is not objective progress");
+    }
+
+    #[test]
+    fn action_effect_is_bound_to_target_not_an_unrelated_repaint() {
+        let mut before=page(vec![node("search","Search SQL",None),node("filter","Filter",None)]);
+        before.interactive_nodes[0].tag="input".into();
+        before.interactive_nodes[0].role="searchbox".into();
+        before.interactive_nodes[0].search_state=Some("empty".into());
+        let type_action=BrowserAction::TypeText{
+            node_id:"search".into(),text:"SQL INSERT".into(),is_sensitive:false,
+        };
+        let mut repaint=before.clone();
+        repaint.text_excerpt="Updated promotions and navigation chrome".into();
+        repaint.interactive_nodes[1].search_state=Some("filled".into());
+        assert!(!effect_observed(GOAL,"Locate SQL INSERT",&before,&repaint,&type_action));
+        let mut typed=before.clone();
+        typed.interactive_nodes[0].search_state=Some("filled".into());
+        assert!(effect_observed(GOAL,"Locate SQL INSERT",&before,&typed,&type_action));
+        assert!(!effect_observed(GOAL,"Locate SQL INSERT",&typed,&typed,&type_action));
+        assert!(!effect_observed(GOAL,"Locate SQL INSERT",&before,&typed,
+            &BrowserAction::TypeText{node_id:"search".into(),
+                text:"secret".into(),is_sensitive:true}));
+
+        let click=BrowserAction::Click{
+            node_id:"filter".into(),element_label:"Filter".into(),is_submit:false,
+        };
+        assert!(!effect_observed(GOAL,"Locate SQL INSERT",&before,&repaint,&click),
+            "Unrelated text and a different control must not prove the clicked control worked");
+    }
+
+    #[test]
+    fn dropdown_toggle_and_scroll_need_exact_native_readback() {
+        let mut before=page(vec![node("mode","Mode",None),node("enabled","Enabled",None)]);
+        before.interactive_nodes[0].tag="select".into();
+        before.interactive_nodes[0].search_state=Some("selected_option:Basic".into());
+        before.interactive_nodes[1].checked=Some(false);
+        let choose=BrowserAction::SelectOption{node_id:"mode".into(),option_label:"Advanced".into()};
+        let toggle=BrowserAction::SetChecked{node_id:"enabled".into(),
+            element_label:"Enabled".into(),checked:true};
+        let mut after=before.clone();
+        after.interactive_nodes[0].search_state=Some("selected_option:Advanced".into());
+        assert!(effect_observed("Set Advanced mode","Choose advanced",&before,&after,&choose));
+        assert!(!effect_observed("Set Advanced mode","Choose advanced",&before,&after,
+            &BrowserAction::SelectOption{node_id:"mode".into(),option_label:"Basic".into()}));
+        assert!(!effect_observed("Enable option","Enable option",&before,&after,&toggle));
+        after.interactive_nodes[1].checked=Some(true);
+        assert!(effect_observed("Enable option","Enable option",&before,&after,&toggle));
+        let scroll=BrowserAction::Scroll{delta_y:350};
+        assert!(!effect_observed(GOAL,"Locate SQL INSERT",&before,&after,&scroll));
+        let mut scrolled=before.clone();
+        scrolled.structure.scroll_y=Some(350);
+        let mut start=before.clone();
+        start.structure.scroll_y=Some(0);
+        assert!(effect_observed(GOAL,"Locate SQL INSERT",&start,&scrolled,&scroll));
+        assert!(!effect_observed(GOAL,"Locate SQL INSERT",&start,&start,&scroll));
     }
 }

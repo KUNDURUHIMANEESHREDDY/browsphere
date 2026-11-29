@@ -5,7 +5,7 @@ ROOT=Path(__file__).resolve().parents[2]
 EDGE=Path(os.environ.get("ProgramFiles(x86)",r"C:\Program Files (x86)"))/"Microsoft/Edge/Application/msedge.exe"
 source=(ROOT/"src-tauri/src/agent/dom_extractor.rs").read_text(encoding="utf-8")
 template=re.search(r'r#"\(function\(\) \{\{(.*?)\}\}\)\(\);"#',source,re.S).group(0)[3:-2]
-js=template.replace("{request_id}","test-observer").replace("{max_nodes}","120").replace("{max_text_chars}","2400").replace("{{","{").replace("}}","}").rstrip(";")
+js=template.replace("{request_id}","test-observer").replace("{max_nodes}","120").replace("{max_text_chars}","2400").replace("{{","{").replace("}}","}").replace("{playwright_accessibility}", (ROOT / "src-tauri/src/agent/upstream/playwright_link_semantics.js").read_text(encoding="utf-8")).rstrip(";")
 fixture="""<!doctype html><html><body><style>body{margin:0}main button{display:block;width:140px;height:30px}#target{position:fixed;top:60px;left:240px;width:250px;height:65px;font-size:22px}#cover{position:fixed;top:60px;left:240px;width:250px;height:65px;background:#fff;z-index:99}</style><main>"""+''.join(f'<button>Unrelated control {i}</button>' for i in range(140))+"""<button id="target">Field Guide</button></main><script>
 const normal=()=>"""+js+""";
 const probe=(point,viewport)=>"""+js.replace("const POINT_PROBE = null;","const POINT_PROBE = {point,viewport};")+""";

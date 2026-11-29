@@ -49,10 +49,19 @@ pub struct PageStructure {
     pub articles: u16,
     pub result_regions: u16,
     pub result_links: u16,
+    /// Visible, bounded snippets associated with observed result node IDs.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub result_contexts: HashMap<String,String>,
+    /// Public query-free destinations bound to observed organic Bing anchors.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub bing_result_destinations: HashMap<String,String>,
     pub product_cards: u16,
     pub priced_cards: u16,
     pub offer_blocks: u16,
     pub loading: bool,
+    /// Native scroll position for action-effect readback, not task completion.
+    /// Missing on older snapshots; never infer movement from dispatch alone.
+    pub scroll_y: Option<i32>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DomSnapshot {
@@ -80,6 +89,8 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
   const EXPLICIT_LINK_SOURCE = null;
   const NAMED_RESEARCH_SOURCE = null;
   const FOCUS_TERMS = [];
+  // Pinned upstream Playwright role/name implementation. No action API.
+  const playwrightLinkSemantics = {playwright_accessibility};
 
   const SENSITIVE_RE = /(password|passwd|passcode|otp|one[-_]?time|cvv|cvc|card[-_]?num|cc[-_]|ssn|secret|api[-_]?key|token)/i;
   const INTERACTIVE_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA", "SUMMARY", "OPTION", "DIALOG"]);
@@ -138,6 +149,8 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
   function computeAccessibleName(el) {{
     const calendarLabel=calendarDateLabel(el);
     if(calendarLabel)return calendarLabel;
+    const upstreamLink = playwrightLinkSemantics(el);
+    if(upstreamLink?.name)return upstreamLink.name;
     const ariaLabel = el.getAttribute("aria-label");
     // Framework serialization bugs can expose HTML or a sanitizer diagnostic
     // as every button's aria-label. Use the rendered label instead; never use
@@ -211,6 +224,29 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
   // Resolve only explicit, public retailer product URLs on known search
   // result pages. Opaque redirect tokens and all tracking parameters stay
   // private; never guess a destination or treat a snippet as evidence.
+  // Preserve only the validated public destination, never the redirect token.
+  function publicBingResultDestination(el) {{
+    if(location.origin!=="https://www.bing.com"||location.pathname!=="/search"||
+       !el.matches("h2 a[href]")||!el.closest('#b_results li.b_algo')||!isVisible(el)||
+       el.closest('[hidden],[aria-hidden="true"],form,[contenteditable],.b_ad')||el.hasAttribute('download'))return null;
+    try{{
+      const redirect=new URL(el.href);
+      if(redirect.origin!==location.origin||redirect.pathname!=="/ck/a"||redirect.username||redirect.password)return null;
+      const values=redirect.searchParams.getAll("u");
+      if(values.length!==1||values[0].length>4098||!/^a1[A-Za-z0-9_-]+={{0,2}}$/.test(values[0]))return null;
+      const chunk=values[0].slice(2).replace(/-/g,"+").replace(/_/g,"/").replace(/=+$/,"");
+      const decoded=atob(chunk.padEnd(Math.ceil(chunk.length/4)*4,"="));
+      const raw=new TextDecoder("utf-8",{{fatal:true}}).decode(Uint8Array.from(decoded,c=>c.charCodeAt(0)));
+      if(raw.length>2048||/[\x00-\x20\x7f\\]/.test(raw))return null;
+      const u=new URL(raw),host=u.hostname;
+      if(u.protocol!=="https:"||u.port||u.username||u.password||u.search||u.hash||u.pathname.length>480||
+         !host.includes(".")||host.endsWith(".")||/^[0-9.]+$/.test(host)||
+         /\.(?:local|localhost|internal|test|invalid|onion|example)$/.test(host)||
+         /(?:^|\.)(?:bing|google|duckduckgo)\.com$/.test(host)||
+         /\/(?:auth|login|sign[-_]?in|account|checkout|payment|oauth|token|password|consent)(?:\/|$)/i.test(u.pathname))return null;
+      return u.origin+u.pathname;
+    }}catch(_e){{return null;}}
+  }}
   function publicNamedResearchLink(el) {{
     // Only scoped user-named research may recover a public organic result.
     // Raw redirect tokens, query strings, credentials and ads never leave DOM.
@@ -369,6 +405,8 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
   }}
   const activeDialog = dialogs.at(-1) || null;
   const nodes = [];
+  const resultContexts = Object.create(null);
+  const bingResultDestinations = Object.create(null);
   // Dynamic SPAs replace elements between observations. Every new node must
   // receive a unique ID; restarting an n_1 counter could silently target a
   // different, older control with the same data-aether-id.
@@ -437,7 +475,7 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
         nodes.push({{
           node_id: nodeId,
           tag: current.tagName.toLowerCase(),
-          role: (current.getAttribute("role") ||
+          role: (playwrightLinkSemantics(current)?.role || current.getAttribute("role") ||
             (current.tagName==="INPUT" && current.matches('input[type="search"],input[name="search"],input[name="search_query"]') && !isSensitiveField(current) ? "searchbox" :
             current.isContentEditable ? "textbox" :
             ((current.tagName === "INPUT" && ["checkbox", "radio"].includes(typeAttr))
@@ -485,6 +523,14 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
                 /^(?:enter |select )?(?:from|to|origin|destination|departure|arrival)(?: station| city| location)?$/i.test(computeAccessibleName(current).trim());
             if ((current.matches(selector) || current.matches('input[role="combobox"], input[aria-autocomplete="list"], input[aria-autocomplete="both"]') || publicRoute) && !current.disabled && typeAttr !== "hidden") {{
               return String(current.value || "").trim() ? "filled" : "empty";
+            }}
+            // Only record empty/filled occupancy for ordinary public editors.
+            // No value or text is ever transferred to Rust as an input value.
+            if ((current.tagName === "INPUT" &&
+                 ["", "text", "search", "email", "url", "tel", "number"].includes(typeAttr))
+                || current.tagName === "TEXTAREA" || current.isContentEditable) {{
+              const value = current.isContentEditable ? current.innerText : current.value;
+              return String(value || "").trim() ? "filled" : "empty";
             }}
             if (formSubmit && form) {{
               const fields = Array.from(form.querySelectorAll(selector))
@@ -585,6 +631,40 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
   // Prioritize real form fields independent of site layout or navigation size.
   for (const field of Array.from(document.querySelectorAll('input:not([type="hidden"]), textarea, select, [role="combobox"], [role="searchbox"], [role="option"]')).slice(0, 60)) {{
     if (isVisible(field) && !isSensitiveField(field)) walk(field, true);
+  }}
+  // Reserve organic Bing results and bind canonical destinations to the
+  // same fresh node IDs. General href redaction remains unchanged.
+  if(location.origin==="https://www.bing.com"&&location.pathname==="/search"){{
+    for(const a of Array.from(document.querySelectorAll('#b_results li.b_algo h2 a[href]')).slice(0,36)){{
+      if(nodes.length>=Math.min(MAX_NODES,55))break;
+      const dest=publicBingResultDestination(a);if(!dest)continue;
+      walk(a,true);
+      const id=a.getAttribute('data-aether-id');
+      if(nodes.some(n=>n.node_id===id&&!n.is_sensitive&&!n.is_submit))bingResultDestinations[id]=dest;
+    }}
+  }}
+  // Bind rendered result snippets to their actual link, not the surrounding
+  // page. Never use hidden text, input values, or ambiguous multi-link cards.
+  if(/(?:search|results)/i.test(location.pathname)||new URL(location.href).searchParams.has("q")){{
+    const regions=document.querySelectorAll('#search-results,.search-results,ul.search,ol.search,[class*="result-list"],[class*="results-list"],[data-testid*="search-results"]');
+    for(const region of Array.from(regions).slice(0,8)){{
+      if(!isVisible(region))continue;
+      for(const link of Array.from(region.querySelectorAll('a[href]')).slice(0,120)){{
+        if(Object.keys(resultContexts).length>=60||nodes.length>=Math.min(MAX_NODES,85))break;
+        if(!isVisible(link)||link.closest('nav,header,footer,form,[contenteditable],[aria-hidden="true"]'))continue;
+        const card=link.closest('li,article,[role="listitem"],[class*="result-item"],[class*="search-result"]');
+        if(!card||card===region||!region.contains(card)||!isVisible(card)||card.querySelector('form,input,textarea,[contenteditable]'))continue;
+        const urls=new Set(Array.from(card.querySelectorAll('a[href]')).filter(a=>isVisible(a)&&(a.innerText||"").trim()).map(a=>a.href));
+        if(urls.size!==1||!urls.has(link.href)||!(link.innerText||"").trim())continue;
+        const parts=Array.from(card.querySelectorAll('p,[class*="snippet"],[class*="context"],[class*="description"]')).filter(e=>isVisible(e)&&!e.closest('a,form,[hidden],[aria-hidden="true"]'));
+        const snippet=parts.map(e=>(e.innerText||"").replace(/\s+/g," ").trim()).filter(Boolean).join(" ").slice(0,420);
+        // Result links can render before asynchronously loaded snippets.
+        // Reserve their actual native nodes even when no snippet is ready.
+        walk(link,true);
+        const id=link.getAttribute('data-aether-id');
+        if(snippet.length>=20&&nodes.some(n=>n.node_id===id&&!n.is_sensitive&&!n.is_submit))resultContexts[id]=snippet;
+      }}
+    }}
   }}
   // Reserve actual visible organic results before navigation and search
   // controls consume the native model's bounded node budget.
@@ -781,7 +861,7 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
     const found=[];
     for(const term of FOCUS_TERMS.slice(0,2)){{
       const matching=[];
-      for(const el of Array.from(root.querySelectorAll('p,dd,li,blockquote')).slice(0,2500)){{
+      for(const el of Array.from(root.querySelectorAll('p,dd,li,blockquote,label,summary,h2,h3,h4,[role="heading"]')).slice(0,2500)){{
         if(!isVisible(el)||el.closest('nav,aside,header,footer,form,[hidden],[inert],[aria-hidden="true"],[role="navigation"],[role="dialog"],[contenteditable]')||el.querySelector('p,dd,li,blockquote'))continue;
         const text=(el.innerText||"").replace(/\s+/g," ").trim();
         if(text.length>12000||!text.toLowerCase().includes(term))continue;
@@ -843,9 +923,12 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
       articles: counts('article,[role="article"]'),
       result_regions: regions.length,
       result_links: Math.min(120,links.size),
+      result_contexts: resultContexts,
+      bing_result_destinations: bingResultDestinations,
       product_cards: Math.min(120,productCards),
       priced_cards: Math.min(120,pricedCards),
       offer_blocks: Math.min(120,offerBlocks),
+      scroll_y: Math.round(window.scrollY),
       loading: document.readyState==="loading" || root.getAttribute('aria-busy')==="true" ||
         scoped('[role="progressbar"],[aria-busy="true"]').some(el=>/load|progress/i.test((el.getAttribute('aria-label')||"")+" "+(el.innerText||"").slice(0,80)))
     }};
@@ -867,7 +950,8 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
 }})();"#,
         request_id = request_id,
         max_nodes = max_nodes,
-        max_text_chars = max_text_chars
+        max_text_chars = max_text_chars,
+        playwright_accessibility = include_str!("upstream/playwright_link_semantics.js")
     )
 }
 

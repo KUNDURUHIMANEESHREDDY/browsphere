@@ -1,6 +1,8 @@
 # Lucia agent production gate
 
-Updated: 22 November 2026
+**GENERAL LUCIA RELIABILITY: NOT DONE (27 November 2026).** Real-site link-following (6/6 in recent LFM3/Qwen trials), a Rust build, and unit tests are component evidence only. None certify complex autonomous task completion. Do not describe the general reliability gate as passed until the separate [complex live acceptance gate](../../tests/e2e/COMPLEX_AUTONOMY_BENCHMARK.md) meets every requirement on a freshly built native executable. Unexecuted, resource-blocked, model-admission-failed and mock trials are not passes. Clean-machine installer, security and performance gates remain independently open.
+
+Updated: 27 November 2026
 
 ## Scope implemented in this pass
 

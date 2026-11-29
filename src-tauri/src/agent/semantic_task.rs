@@ -186,7 +186,12 @@ pub fn ungrounded_advisory_can_fall_back(goal:&str,error:&str,proposal:Option<&S
         !goal.to_ascii_lowercase().contains(&c.span.to_ascii_lowercase())));
     explicit.ordered.is_empty() && !fabricated_constraint &&
         ["Semantic span has no literal user anchor","Ambiguous semantic span",
-         "Semantic concept must quote an exact span of the original user goal"]
+         "Semantic concept must quote an exact span of the original user goal",
+         // A model may map only some of its otherwise valid stages into the
+         // optional semantic graph. For unordered goals the original goal,
+         // stage objectives and native completion gates remain authoritative.
+         // Explicit ordered goals must still reject this and repair the map.
+         "Semantic objectives do not cover every execution stage"]
         .iter().any(|s|error.contains(s))
 }
 impl SemanticTask{
@@ -342,6 +347,11 @@ mod tests{
         let task="On the current local test website, submit the feedback form, then report the visible feedback confirmation. Do not submit the application form.";
         assert!(ungrounded_advisory_can_fall_back(task,"Semantic span has no literal user anchor",None));
         assert!(!ungrounded_advisory_can_fall_back(task,"Semantic relationship violates explicit user ordering",None));
+        assert!(ungrounded_advisory_can_fall_back(task,
+            "Semantic objectives do not cover every execution stage",None));
+        assert!(!ungrounded_advisory_can_fall_back(
+            "First select the category, then set the format",
+            "Semantic objectives do not cover every execution stage",None));
         assert!(!ungrounded_advisory_can_fall_back("First open the guide, then submit the form; do not purchase.",
             "Semantic span has no literal user anchor",None));
         let altered=SemanticTask{concepts:vec![Concept{kind:ConceptKind::Constraint,

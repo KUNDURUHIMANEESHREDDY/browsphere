@@ -22,6 +22,7 @@ pub mod observed_facts;
 pub mod semantic_task;
 pub mod deliberation;
 pub mod recovery;
+pub mod wrong_action_recovery;
 pub mod media_verifier;
 pub mod reactive_perception;
 
@@ -33,6 +34,7 @@ pub mod mcp_sandbox;
 
 pub mod workflow;
 pub mod adaptive_graph;
+pub mod upstream_scheduler;
 pub mod objective_gate;
 pub mod skills;
 pub mod browser_skills;

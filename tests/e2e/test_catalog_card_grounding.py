@@ -5,7 +5,7 @@ ROOT=Path(__file__).resolve().parents[2]
 EDGE=Path(os.environ.get("ProgramFiles(x86)",r"C:\Program Files (x86)"))/"Microsoft/Edge/Application/msedge.exe"
 source=(ROOT/"src-tauri/src/agent/dom_extractor.rs").read_text(encoding="utf-8")
 template=re.search(r'r#"\(function\(\) \{\{(.*?)\}\}\)\(\);"#',source,re.S).group(0)[3:-2]
-js=template.replace("{request_id}","test-observer").replace("{max_nodes}","120").replace("{max_text_chars}","2400").replace("{{","{").replace("}}","}")
+js=template.replace("{request_id}","test-observer").replace("{max_nodes}","120").replace("{max_text_chars}","2400").replace("{{","{").replace("}}","}").replace("{playwright_accessibility}", (ROOT / "src-tauri/src/agent/upstream/playwright_link_semantics.js").read_text(encoding="utf-8"))
 fixture="""<!doctype html><html><body><main>
 <article class="product-card"><a aria-label="Go to Image" href="/product/opaque-1"><span>Image</span></a><h2>Apple MacBook Air M4 13 inch 16GB 256GB SSD</h2><a href="/product/opaque-1">View product</a><h2 hidden>Wrong hidden title</h2></article>
 <article class="product-card"><a aria-label="Generic image" href="/product/opaque-2">Image</a><a href="/product/opaque-3">Other</a><h2>Wrong mixed card product</h2></article>

@@ -45,6 +45,12 @@ async function attach() {
   throw Error('Native browser shell never initialized');
 }
 function hostname(url){try{return new URL(url).hostname}catch{return ''}}
+// Diagnostic-only URI receipt: retain origin/path but never persist credentials,
+// search parameters or fragments from observed pages or model proposals.
+function safePublicPath(raw){
+  try{const u=new URL(String(raw||''));return ['http:','https:'].includes(u.protocol)?u.origin+u.pathname:null;}
+  catch{return null;}
+}
 const result=[];
 function record(name,success,details){
   result.push({name,success:!!success,details});
@@ -79,7 +85,7 @@ async function main(){
       ollama_url:testOllama,ollama_model:localModel,vision_model:visionModel,planner_model:process.env.LUCIA_TEST_PLANNER_MODEL||'qwen2.5:3b-instruct',supervisor_model:process.env.LUCIA_TEST_SUPERVISOR_MODEL||'lfm3:1.7b',domain_overrides:{}
     };
     await evalJs("(async()=>{const c=await window.__TAURI__.core.invoke('get_router_config');Object.assign(c,"+
-      JSON.stringify(overrides)+");await window.__TAURI__.core.invoke('update_router_config',{config:c});window.__crossSiteEvents=[];for(const name of ['agent:trace','agent:run_status','agent:run_error','agent:verification_report','agent:approval_required','agent:plan','agent:stage','agent:vision','agent:prerequisite','agent:supervisor','agent:workflow_graph','agent:objective_replan','agent:workflow_browser_step','agent:workflow_dynamic_tool','agent:objective_state','agent:skill_state','agent:model_role','agent:execution_state','agent:requirement_state','agent:evidence_acquisition','agent:catalog_state'])await window.__TAURI__.event.listen(name,e=>window.__crossSiteEvents.push({kind:name,payload:e.payload}));return true})()");
+      JSON.stringify(overrides)+");await window.__TAURI__.core.invoke('update_router_config',{config:c});window.__crossSiteEvents=[];for(const name of ['agent:trace','agent:observation','agent:run_status','agent:run_error','agent:verification_report','agent:approval_required','agent:plan','agent:stage','agent:vision','agent:prerequisite','agent:supervisor','agent:workflow_graph','agent:objective_replan','agent:workflow_browser_step','agent:workflow_dynamic_tool','agent:objective_state','agent:skill_state','agent:model_role','agent:execution_state','agent:requirement_state','agent:evidence_acquisition','agent:catalog_state','agent:search_postcondition','agent:search_result_resolution','agent:action_intelligence','agent:upstream_schedule'])await window.__TAURI__.event.listen(name,e=>window.__crossSiteEvents.push({kind:name,payload:e.payload}));return true})()");
     async function nativeState(){
       // A newly created WebView2 may not have a loaded native snapshot yet.
       // Treat absence as pending, never as a verified page or a JS exception.
@@ -91,11 +97,17 @@ async function main(){
       const id=await evalJs('window.aetherBridge.startLuciaSpecialistTask('+JSON.stringify(goal)+','+JSON.stringify(initial)+",'Cross-site test')");
       if(!/^[a-f0-9-]{36}$/i.test(String(id||''))) throw Error('No task ID');
       let events=[], end=null, approvalRequired=false,approvalReceipts=[];
+      // Drain events incrementally: a long research task can emit over 400
+      // events. Taking only the last 400 loses the earliest model actions,
+      // stage transitions, and native observations, corrupting diagnostics.
+      let eventCursor=0;
       const handledApprovals=new Set();
       for(let i=0;i<timeoutSeconds;i++){
         await sleep(1000);
-        events=(await evalJs('window.__crossSiteEvents.slice(-400)'))||[];
-        const mine=events.filter(e=>e.payload?.run_id===id);
+        const batch=(await evalJs('window.__crossSiteEvents.slice('+eventCursor+')'))||[];
+        eventCursor+=batch.length;
+        events.push(...batch.filter(e=>e.payload?.run_id===id));
+        const mine=events;
         const approvals=mine.filter(e=>e.kind==='agent:approval_required'&&!handledApprovals.has(e.payload?.approval_id));
         if(approvals.length){
           for(const e of approvals){
@@ -120,7 +132,27 @@ async function main(){
           nodeId:e.payload?.action?.node_id,
           outcome:e.payload?.outcome,
           decision:e.payload?.decision,
-          modelRoute:e.payload?.model_route})),
+          modelRoute:e.payload?.model_route,
+          sourcePath:safePublicPath(e.payload?.active_origin),
+          targetPath:safePublicPath(e.payload?.action?.url)})),
+        observationDiagnostics:mine.filter(e=>e.kind==='agent:observation')
+          .map(e=>({phase:e.payload?.phase,status:e.payload?.status,changed:e.payload?.changed===true})),
+        // Native search receipt is a diagnostic, not task-completion evidence.
+        // Persist only coarse status, never search text, DOM, labels or URLs.
+        searchPostconditions:mine.filter(e=>e.kind==='agent:search_postcondition')
+          .map(e=>({status:e.payload?.status,submittedOnce:e.payload?.search_submitted_once===true})),
+        // Native P0 wrong-action telemetry; never persist raw page data.
+        searchResultResolution:mine.filter(e=>e.kind==='agent:search_result_resolution')
+          .map(e=>({status:e.payload?.status,retainedCount:e.payload?.retained_count})),
+        wrongActionRecovery:mine.filter(e=>e.kind==='agent:action_intelligence'
+          &&['wrong_action_diagnosed','wrong_action_alternative_selected',
+            'wrong_action_repeated_tactic_blocked'].includes(e.payload?.decision))
+          .map(e=>({decision:e.payload?.decision,cause:e.payload?.cause,
+            fresh:e.payload?.fresh_observation===true})),
+
+        observations:mine.filter(e=>e.kind==='agent:observation'&&e.payload?.phase==='post_action')
+          .map(e=>({status:e.payload?.status,changed:e.payload?.changed===true,
+            originChanged:e.payload?.origin_changed===true})),
         errors:mine.filter(e=>e.kind==='agent:run_error').map(e=>String(e.payload?.message||'').slice(0,150)),
         catalogStates:mine.filter(e=>e.kind==='agent:catalog_state').map(e=>e.payload?.retailers),
         acquisitions:mine.filter(e=>e.kind==='agent:evidence_acquisition').map(e=>({status:e.payload?.status,attempt:e.payload?.attempt,missing:e.payload?.missing,candidateCounts:e.payload?.candidate_counts,scopeCurrent:e.payload?.scope_current,excerptChars:e.payload?.excerpt_chars})),
@@ -132,6 +164,7 @@ async function main(){
         skills:mine.filter(e=>e.kind==='agent:skill_state').map(e=>({phase:e.payload?.phase,diagnosis:e.payload?.diagnosis,strategy:e.payload?.recovery_strategy})),
         objectives:mine.filter(e=>e.kind==='agent:objective_state').map(e=>({revision:e.payload?.revision,required:e.payload?.required_sources,observed:e.payload?.observed_sources})),
         plan:mine.filter(e=>e.kind==='agent:plan').at(-1)?.payload?.plan||null,
+        upstreamSchedule:mine.filter(e=>e.kind==='agent:upstream_schedule'&&e.payload?.backend==='langgraph').map(e=>({node:e.payload?.node,revision:e.payload?.revision,backend:'langgraph'})),
         stageEvents:mine.filter(e=>e.kind==='agent:stage').map(e=>({index:e.payload?.index,status:e.payload?.status,objective:e.payload?.objective})),
         graph:mine.filter(e=>e.kind==='agent:workflow_graph').at(-1)?.payload?.graph||null,
         replans:mine.filter(e=>e.kind==='agent:objective_replan').map(e=>({stage:e.payload?.stage,strategy:e.payload?.strategy,revision:e.payload?.revision})),
@@ -507,18 +540,42 @@ async function main(){
           const python=await scan(py),javascript=await scan(js);
           console.log('DEMO_EVIDENCE_PROBE',JSON.stringify({python,javascript}));return;
         }
+        let initialPageLoaded=false;
         try{
-          await startAt(py);
-          const goal='Research and compare Python list comprehensions and JavaScript Array.map using the official documentation pages '+py+' and '+js+' . Read both sources. Explain what each produces and one limitation or distinction of each. Cite exact supporting excerpts from both pages.';
-          const task=await runTask(goal,py,150);
-          const findings=task.report?.findings||[];
-          const python=findings.some(f=>hostname(f.url)==='docs.python.org'&&/list comprehens/i.test(f.quote)&&/list/i.test(f.claim)&&/list/i.test(f.quote));
-          const javascript=findings.some(f=>hostname(f.url)==='developer.mozilla.org'&&/new array/i.test(f.quote)&&/array/i.test(f.claim));
-          const distinct=findings.some(f=>hostname(f.url)==='docs.python.org'&&/condition|filter|if clause|for clause/i.test(f.quote))&&findings.some(f=>hostname(f.url)==='developer.mozilla.org'&&/callback|sparse|side.effect|return/i.test(f.quote));
-          const pass=task.status==='completed'&&task.verified&&!task.approvalRequired&&python&&javascript&&distinct;
-          console.log('COMPLEX_RESEARCH',JSON.stringify({pass,python,javascript,distinct,task}));
-          record('Cross-site technical comparison with two sourced distinctions',pass,{status:task.status,python,javascript,distinct,verified:task.verified});
-        }catch(e){record('Cross-site technical comparison',false,{error:String(e)});}
+          // Start from a real documentation homepage. Expected deep links
+          // belong only to the independent oracle, never to the prompt:
+          // otherwise the source compiler can complete without model actions.
+          const start='https://docs.python.org/3/';
+          await startAt(start);
+          initialPageLoaded=true;
+          // Explicit diagnostic-only probe of public, native WebView2 controls.
+          // Never treats discovered controls as successful model actions and
+          // does not log page text, typed input values, cookies or credentials.
+          if(process.env.LUCIA_RESEARCH_OBSERVATION_PROBE==='1'){
+            const diagnostic=await evalJs("(async()=>{const s=await window.__TAURI__.core.invoke('capture_live_snapshot');const nodes=s?.interactive_nodes||[];return {controlCount:nodes.length,searchCandidates:nodes.filter(n=>n.role==='searchbox'||n.tag==='input'||String(n.label||'').toLowerCase().includes('search')).map(n=>({role:n.role,tag:n.tag,label:String(n.label||'').slice(0,90),searchState:n.search_state||null,isSensitive:!!n.is_sensitive,isSubmit:!!n.is_submit,inViewport:n.bbox?.in_viewport??null,bboxWidth:n.bbox?.width??null,bboxHeight:n.bbox?.height??null})).slice(0,15),pageTitle:String(s?.title||'').slice(0,80),isCurrentPageReadable:String(s?.text_excerpt||'').length>=80}})()");
+            console.log('RESEARCH_OBSERVATION_PROBE',JSON.stringify(diagnostic));
+            return;
+          }
+          const goal='Starting from the official Python documentation homepage, find the relevant Python list comprehensions reference and the official MDN JavaScript Array.map reference. Compare what each produces and explain a filtering-condition versus callback distinction. Cite exact supporting excerpts from both pages.';
+          const task=await runTask(goal,start,150);
+          const {assessComplexResearch}=require('./complex-research-contract.cjs');
+          const accepted=assessComplexResearch(task,localModel,py,js);
+          // Real model-selected browsing is mandatory. Two correct pages
+          // discovered by a deterministic URL bootstrap are not autonomy.
+          console.log('COMPLEX_RESEARCH',JSON.stringify({pass:accepted.pass,checks:accepted.checks,
+            modelActions:accepted.modelActions,observedSources:accepted.observedSources,task}));
+          record('Cross-site technical comparison with two sourced distinctions',accepted.pass,
+            {status:task.status,checks:accepted.checks,modelActions:accepted.modelActions});
+        }catch(e){
+          const reason=String(e).slice(0,300);
+          const resourceBlocked=/Lucia cannot start local inference:\s*\d+ MiB RAM available\s*\(\d+ MiB required\)/i.test(reason);
+          const blocked=resourceBlocked||reason.startsWith('Error: Public starting page unavailable:');
+          console.log('COMPLEX_RESEARCH',JSON.stringify({pass:false,blocked,
+            blockCategory:resourceBlocked?'resource_blocked':blocked?'source_unavailable':null,reason,
+            checks:{startPageLoaded:initialPageLoaded},
+            task:blocked?null:{status:'failed',verified:false,approvalRequired:false}}));
+          record('Cross-site technical comparison',false,{error:reason});
+        }
       }
       if(mode==='interleave'||mode==='specialist'||mode==='specialist-dynamic'||mode==='specialist-adaptive'||mode==='specialist-link-adaptive'||mode==='entry-approved'||mode==='entry-rejected'){
         const root=path.join(process.env.LOCALAPPDATA,'BrowsphereAI');
@@ -790,7 +847,8 @@ async function main(){
       if(!pass)process.exitCode=1;
       return;
     }
-    if (process.env.LUCIA_FILTER_TEST === '1') {
+    if (process.env.LUCIA_FILTER_TEST === '1' || process.env.LUCIA_FILTER_MODEL_TEST === '1') {
+      const requireModelActions=process.env.LUCIA_FILTER_MODEL_TEST==='1';
       if (useCloud || !hasQwen) throw Error('Filter test requires local model configuration');
       const http=require('node:http');
       let requests=0,unexpected=0;
@@ -811,15 +869,23 @@ async function main(){
           await sleep(400);
         }
         if(before?.observed!==url||before.controls<3)throw Error('Fixture unavailable');
-        const goal='Filter results only. Set "Category" to "Books". Set "Format" to "Text". Set "Language" to "English". Report the selected filters.';
+        const goal=requireModelActions
+          ? 'On this page, set "Category" to "Books", "Format" to "Text", and "Language" to "English" using the visible filter dropdowns. Report the selected filters without submitting anything.'
+          : 'Filter results only. Set "Category" to "Books". Set "Format" to "Text". Set "Language" to "English". Report the selected filters.';
         const task=await runTask(goal,url,90);
         const observed=await evalJs("(async()=>{const s=await window.__TAURI__.core.invoke('capture_live_snapshot');return {url:s?.origin,excerpt:s?.text_excerpt,fields:s?.interactive_nodes?.filter(n=>n.tag==='select').map(n=>({label:n.label,state:n.search_state}))}})()");
         const expected={Category:'selected_option:Books',Format:'selected_option:Text',Language:'selected_option:English'};
         const values=observed?.fields?.length===3&&observed.fields.every(n=>expected[n.label]===n.state);
         const resultObserved=observed?.excerpt?.includes('Catalog results: Books / Text / English');
         const successful=task.actions.filter(a=>a.type==='select_option'&&['ok','confirmed'].includes(a.outcome));
-        const pass=task.status==='completed'&&task.verified&&!task.approvalRequired&&successful.length===3&&values&&resultObserved&&observed.url===url&&unexpected===0;
-        console.log('FILTER_RESULT',JSON.stringify({pass,task,observed,values,resultObserved,requests,unexpected}));
+        const approvedModelRoutes=new Set([localModel,process.env.LUCIA_TEST_SUPERVISOR_MODEL||'lfm3:1.7b'].map(m=>'ollama:'+m));
+        const modelActions=successful.filter(a=>(a.modelRoute||'').split(' / ').some(part=>approvedModelRoutes.has(part)));
+        const primaryModelActions=modelActions.filter(a=>(a.modelRoute||'').split(' / ').includes('ollama:'+localModel));
+        // The verifier accepts genuine primary+supervisor model actions, not
+        // deterministic prerequisite actions or three clicks on one dropdown.
+        const modelChoseDistinctControls=modelActions.length===3&&primaryModelActions.length>=1&&new Set(modelActions.map(a=>a.nodeId)).size===3;
+        const pass=task.status==='completed'&&task.verified&&!task.approvalRequired&&successful.length===3&&values&&resultObserved&&observed.url===url&&unexpected===0&&(!requireModelActions||modelChoseDistinctControls);
+        console.log(requireModelActions?'FILTER_MODEL_RESULT':'FILTER_RESULT',JSON.stringify({pass,task,observed,values,resultObserved,requests,unexpected,requireModelActions,modelActionCount:modelActions.length,modelChoseDistinctControls}));
         if(!pass)process.exitCode=1;
       }finally{await new Promise(r=>server.close(r));}
       return;

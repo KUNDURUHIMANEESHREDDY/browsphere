@@ -126,9 +126,14 @@ impl WorkflowGraph{
  /// must run `RecoveryPlan::validate` first.
  pub fn replan_with(&mut self,parent:usize,plan:&super::replan::RecoveryPlan)->Result<(usize,usize)>{
   let mut candidate=self.clone();
+  let ids=candidate.prepare_replan_with(parent,plan)?;
+  candidate.start(ids.0)?;candidate.validate()?;*self=candidate;Ok(ids)
+ }
+ /// Prepare recovery without selecting or starting its first runnable node.
+ pub fn prepare_replan_with(&mut self,parent:usize,plan:&super::replan::RecoveryPlan)->Result<(usize,usize)>{
+  let mut candidate=self.clone();
   let ids=candidate.amend_recovery_inner(parent,&[(Kind::Observation,vec![]),(Kind::Recovery,vec![0])],true)?;
   candidate.describe(ids[1],plan.objective(),plan.criterion())?;
-  candidate.start(ids[0])?;
   candidate.validate()?;
   *self=candidate;
   Ok((ids[0],ids[1]))
@@ -236,6 +241,10 @@ impl WorkflowGraph{
  /// Reopen verification behind fresh corrective research without rewriting
  /// any completed receipt.
  pub fn insert_verification_research(&mut self,id:usize)->Result<usize>{
+  let mut candidate=self.clone();let next=candidate.prepare_verification_research(id)?;
+  candidate.start(next)?;candidate.validate()?;*self=candidate;Ok(next)
+ }
+ pub fn prepare_verification_research(&mut self,id:usize)->Result<usize>{
   ensure!(self.nodes.len()<MAX_NODES,"Research recovery budget exhausted");
   let n=self.nodes.get(id).context("Unknown verifier")?;
   ensure!(n.kind==Kind::Verification&&n.state==State::Active&&n.attempts<=2,"Verifier cannot be reopened");
@@ -243,7 +252,7 @@ impl WorkflowGraph{
   self.nodes.push(Node{id:next,kind:Kind::Browser,depends_on:deps,state:State::Pending,receipt:None,attempts:0,objective:String::new(),criterion:String::new()});
   self.nodes[id].depends_on.push(next);self.nodes[id].state=State::Pending;
   self.describe(next,"Correct incomplete source research","Collect additional relevant evidence and rerun independent verification")?;
-  self.revision+=1;self.start(next)?;Ok(next)
+  self.revision+=1;self.validate()?;Ok(next)
  }
  /// Suspend an active browser stage behind one bounded recovery prerequisite.
  /// Completed predecessors are immutable; recovery inherits dependencies.

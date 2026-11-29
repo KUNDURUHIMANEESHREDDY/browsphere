@@ -289,7 +289,13 @@ fn build_key_script_mode(node_id:&str,key:&str,native_scope:Option<(&str,&str)>)
               return fail("Consequential search form blocked");
           }}
           if(scope){{
-            if(location.href!==scope[0]||String(el.value||"")!==scope[1])return fail("Catalog search query or destination changed");
+            // A nonempty scope query requires an exact catalog readback.
+            // An empty scope query is reserved for a native public-search
+            // Enter after the Rust policy and fresh DOM have already verified
+            // one non-sensitive, filled search field. Never use it for forms
+            // that contain another editable field or a cross-origin action.
+            if(location.href!==scope[0]||(scope[1]!==""&&String(el.value||"")!==scope[1]))
+              return fail("Catalog search query or destination changed");
             if(el.isContentEditable||!["input","textarea"].includes(tag))return fail("Native catalog Enter requires a native input");
             el.focus();
             const active=el.getRootNode().activeElement;
@@ -298,6 +304,25 @@ fn build_key_script_mode(node_id:&str,key:&str,native_scope:Option<(&str,&str)>)
             let hit=document.elementFromPoint(x,y);
             while(hit?.shadowRoot?.elementFromPoint){{const next=hit.shadowRoot.elementFromPoint(x,y);if(!next||next===hit)break;hit=next;}}
             if(active!==el||hit!==el)return fail("Search input not focused or obstructed");
+            // An authorized public search can use the browser's ordinary form
+            // submission semantics, rather than an unreliable keyboard event.
+            // Choose exactly one dispatch method BEFORE any action is sent.
+            // Restrict the direct path to explicit same-origin GET search
+            // forms with no additional successful fields or target overrides.
+            if(scope[1]===""&&form&&el.form===form){{
+              const endpoint=new URL(form.getAttribute("action")||location.href,location.href);
+              const target=(form.getAttribute("target")||document.querySelector("base[target]")?.getAttribute("target")||"_self").toLowerCase();
+              const fields=Array.from(form.elements);
+              const singleQuery=fields.every(f=>f===el||f.matches('button[type="submit"],button:not([type]),input[type="submit"]'));
+              const explicitSearch=kind==="search"||role==="searchbox";
+              if(explicitSearch&&el.name&&form.method.toLowerCase()==="get"&&form.getAttribute("action")&&
+                 endpoint.protocol==="https:"&&endpoint.origin===location.origin&&!endpoint.username&&!endpoint.password&&
+                 /(?:^|\/|[._-])search(?:$|\/|[._-])/i.test(endpoint.pathname)&&
+                 target==="_self"&&singleQuery&&typeof HTMLFormElement.prototype.requestSubmit==="function"){{
+                HTMLFormElement.prototype.requestSubmit.call(form);
+                return {{success:true,detail:"Validated public GET search form dispatched; results not yet verified"}};
+              }}
+            }}
             return {{success:true,detail:"Native search input validated; dispatch pending"}};
           }}
           el.focus();
@@ -555,6 +580,41 @@ pub async fn execute_catalog_enter(_: &tauri::AppHandle,_:&str,_:&str,_:&str,_:&
     ActionResult{success:false,detail:"Native catalog keyboard is unavailable".into()}
 }
 
+/// Dispatch a genuine native WebView2 Enter only for a separately authorized,
+/// fresh, filled, non-sensitive public search input on the same URL. The
+/// query is intentionally not read, persisted, or logged. The JS preparation
+/// checks focus, hit target, field type, single-field form and same-origin
+/// action; the caller must independently verify actual result links afterward.
+#[cfg(windows)]
+pub async fn execute_public_search_enter(
+    app:&tauri::AppHandle,label:&str,node_id:&str,origin:&str,
+)->ActionResult{
+    let script=build_key_script_mode(node_id,"Enter",Some((origin,"")));
+    let prepared=match crate::agent::native_eval::eval_json(app,label,script,1800).await{
+        Ok(value)=>serde_json::from_value::<ActionResult>(value)
+            .unwrap_or(ActionResult{success:false,detail:"Public search preparation returned invalid acknowledgement".into()}),
+        Err(_)=>return ActionResult{success:false,detail:"Public search preparation unavailable".into()},
+    };
+    if !prepared.success{return prepared;}
+    // A standard GET search was already dispatched by the validated script.
+    // Never send Enter afterward or fall back on an ambiguous acknowledgement.
+    if prepared.detail=="Validated public GET search form dispatched; results not yet verified" {return prepared;}
+    if prepared.detail!="Native search input validated; dispatch pending" {
+        return ActionResult{success:false,detail:"Unknown public search dispatch acknowledgement; do not replay".into()};
+    }
+    if let Err(e)=catalog_key_event(app,label,"keyDown").await{
+        return ActionResult{success:false,detail:format!("Native public search Enter failed: {e}")};
+    }
+    let _=catalog_key_event(app,label,"keyUp").await;
+    ActionResult{success:true,detail:"Native public search Enter dispatched; results not yet verified".into()}
+}
+#[cfg(not(windows))]
+pub async fn execute_public_search_enter(
+    _:&tauri::AppHandle,_:&str,_:&str,_:&str,
+)->ActionResult{
+    ActionResult{success:false,detail:"Native public search keyboard is unavailable".into()}
+}
+
 /// Executes an approved `BrowserAction` directly against the `active-tab` child WebView2
 /// without stealing OS window focus.
 pub async fn execute_browser_action(
@@ -713,6 +773,35 @@ mod failure_recovery_execution_tests {
         let submission = script.find("form.requestSubmit()").unwrap();
         assert!(blank < submission);
         assert!(script.contains("!String(el.value || el.textContent || \"\").trim()"));
+    }
+
+    #[test]
+    fn native_public_search_enter_requires_safe_filled_native_input_without_synthetic_dispatch(){
+        let script=build_key_script_mode("native:public-search","Enter",
+            Some(("https://docs.example.org/reference","")));
+        assert!(script.contains("Search field is empty; enter the requested query first"));
+        assert!(script.contains("Sensitive search form"));
+        assert!(script.contains("Search form has additional fields"));
+        assert!(script.contains("Cross-origin search form blocked"));
+        assert!(script.contains("location.href!==scope[0]"));
+        assert!(script.contains("scope[1]!==\"\""));
+        assert!(script.contains("Search input not focused or obstructed"));
+        let pending=script.find("Native search input validated; dispatch pending").unwrap();
+        let synthetic=script.find("const proceed = el.dispatchEvent").unwrap();
+        assert!(pending<synthetic,"native preparation returns before any synthetic Enter");
+        assert!(script.contains("native:public-search"));
+    }
+    #[test]
+    fn public_get_search_form_dispatch_is_narrow_and_exclusive(){
+        let script=build_key_script_mode("search","Enter",Some(("https://docs.example.org/reference","")));
+        for condition in ["scope[1]===\"\"&&form&&el.form===form", "form.method.toLowerCase()===\"get\"", "endpoint.origin===location.origin", "target===\"_self\"&&singleQuery", "explicitSearch&&el.name", "HTMLFormElement.prototype.requestSubmit.call(form)"] {
+            assert!(script.contains(condition),"missing {condition}");
+        }
+        let guard=script.find("target===\"_self\"&&singleQuery").unwrap();
+        let submit=script.find("HTMLFormElement.prototype.requestSubmit.call(form)").unwrap();
+        let ack=script.find("Validated public GET search form dispatched").unwrap();
+        let keyboard=script.find("Native search input validated; dispatch pending").unwrap();
+        assert!(guard<submit&&submit<ack&&ack<keyboard);
     }
 
     #[test]
