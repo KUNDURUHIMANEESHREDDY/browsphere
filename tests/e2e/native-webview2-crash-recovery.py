@@ -123,7 +123,25 @@ def run():
                 for event in json_lines(runtime_log)
             )
 
-        wait_for(reload_confirmed, "confirmed chrome reload", 10)
+        wait_for(reload_confirmed, "accepted chrome reload request", 10)
+
+        def recovery_verified():
+            if any(event.get("event") == "webview_recovery_exhausted"
+                   and event.get("fields", {}).get("component") == "chrome"
+                   for event in json_lines(local / "BrowsphereAI" / "logs" / "errors.jsonl")):
+                return False
+            return any(event.get("event") == "webview_recovery_verified"
+                       and event.get("fields", {}).get("component") == "chrome"
+                       and event.get("fields", {}).get("outcome") is True
+                       for event in json_lines(runtime_log))
+
+        # A successful HRESULT is NOT a recovered renderer. Require native
+        # readback of the trusted chrome and then independently test CDP.
+        wait_for(recovery_verified, "native verified chrome recovery", 30)
+        reloads = [event for event in json_lines(runtime_log)
+                   if event.get("event") == "webview_reload_requested"
+                   and event.get("fields", {}).get("component") == "chrome"]
+        assert 1 <= len(reloads) <= 2, "Recovery must be bounded to two reload requests"
         wait_for(chrome_target, "recovered chrome CDP target", 25)
         with sync_playwright() as playwright:
             browser = playwright.chromium.connect_over_cdp(endpoint, timeout=10000)

@@ -3227,6 +3227,65 @@ mod e2e_webview2_config_tests {
     }
 }
 
+// Recovery must be observed, not inferred from a successful COM request.
+#[cfg(windows)]
+async fn request_chrome_reload(app: &tauri::AppHandle, label: &str) -> bool {
+    let Some(view) = app.get_webview(label) else { return false };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if view.with_webview(move |native| {
+        let requested = unsafe { native.controller().CoreWebView2() }
+            .is_ok_and(|core| unsafe { core.Reload().is_ok() });
+        let _ = tx.send(requested);
+    }).is_err() {
+        return false;
+    }
+    matches!(tokio::time::timeout(std::time::Duration::from_secs(2), rx).await, Ok(Ok(true)))
+}
+
+#[cfg(windows)]
+async fn recover_application_chrome(app: tauri::AppHandle, label: String) {
+    use std::time::{Duration, Instant};
+    // Only the main application chrome is eligible. Never replay a site
+    // navigation, agent action, form submission or external tab reload.
+    if label != "main" { return; }
+    let started = Instant::now();
+    let probe = r#"(() => {
+        const trusted = location.origin === 'http://tauri.localhost'
+            || location.origin === 'https://tauri.localhost'
+            || location.origin === 'tauri://localhost';
+        return trusted && document.readyState === 'complete'
+            && window.aetherBridge?.isNative === true
+            && !!document.querySelector('.tt-tab');
+    })()"#;
+    for attempt in 1..=2 {
+        // The COM callback has unwound before requesting a reload. Use a
+        // longer second delay to allow a failed renderer to be torn down.
+        tokio::time::sleep(Duration::from_millis(if attempt == 1 { 500 } else { 1000 })).await;
+        let requested = request_chrome_reload(&app, &label).await;
+        diagnostics::record("runtime", "webview_reload_requested",
+            serde_json::json!({"component":"chrome","step":attempt,"outcome":requested}));
+        if !requested { continue; }
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            // This is a read-only native COM result, not a page-supplied
+            // command or a claim of success from the crashed renderer.
+            if agent::native_eval::eval_json(&app, &label, probe.to_owned(), 1200)
+                .await.is_ok_and(|value| value == serde_json::Value::Bool(true))
+            {
+                diagnostics::record("runtime", "webview_recovery_verified",
+                    serde_json::json!({"component":"chrome","step":attempt,"outcome":true,
+                        "duration_ms":started.elapsed().as_millis() as u64}));
+                return;
+            }
+            if app.get_webview(&label).is_none() { break; }
+        }
+    }
+    diagnostics::record("errors", "webview_recovery_exhausted",
+        serde_json::json!({"component":"chrome","outcome":false,
+            "duration_ms":started.elapsed().as_millis() as u64}));
+}
+
 #[cfg(windows)]
 fn attach_webview_failure_diagnostics(view: &tauri::Webview, component: &'static str) {
     use webview2_com::{ProcessFailedEventHandler, Microsoft::Web::WebView2::Win32::*};
@@ -3246,7 +3305,7 @@ fn attach_webview_failure_diagnostics(view: &tauri::Webview, component: &'static
             diagnostics::record("crash", "webview_process_failed", serde_json::json!({
                 "component": component, "kind": if known { kind.0 } else { -1 }
             }));
-            // Retry the application chrome once after a renderer exit. Do not
+            // One bounded recovery session per chrome instance. Do not
             // automatically replay website requests or reload a failed browser process.
             if chrome && known && kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED && !attempted.replace(true) {
                 // Tauri may execute main-thread dispatch synchronously when
@@ -3254,21 +3313,7 @@ fn attach_webview_failure_diagnostics(view: &tauri::Webview, component: &'static
                 // so WebView2 can finish handling the failed renderer.
                 let app = app.clone();
                 let label = label.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                    let scheduled = app.get_webview(&label).is_some_and(|view| {
-                        view.with_webview(move |native| {
-                            let requested = unsafe { native.controller().CoreWebView2() }
-                                .is_ok_and(|core| unsafe { core.Reload().is_ok() });
-                            diagnostics::record("runtime", "webview_reload_requested",
-                                serde_json::json!({"component": component, "outcome": requested}));
-                        }).is_ok()
-                    });
-                    if !scheduled {
-                        diagnostics::record("runtime", "webview_reload_requested",
-                            serde_json::json!({"component": component, "outcome": false}));
-                    }
-                });
+                tauri::async_runtime::spawn(recover_application_chrome(app, label));
             }
             Ok(())
         }));
