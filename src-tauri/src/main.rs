@@ -1231,6 +1231,17 @@ async fn open_or_navigate_tab_inner(
             true
         });
 
+    // Tauri's initial window config only covers the chrome WebView. Browsphere
+    // creates website tabs dynamically with WebviewBuilder, so CI-only WebView2
+    // debugging must be applied to these child views as well. The helper returns
+    // None for ordinary launches, keeping production tabs free of a debug port.
+    #[cfg(windows)]
+    let builder = if let Some(args) = e2e_webview2_browser_args() {
+        builder.additional_browser_args(&args)
+    } else {
+        builder
+    };
+
     let child_wv = main_window
         .add_child(
             builder,
