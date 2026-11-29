@@ -206,8 +206,16 @@ async function main(){
    // independent evidence report arrives after that intervention.
    const problemIndex=evs.findIndex(e=>(e.kind==='agent:trace'&&e.payload?.outcome==='failed')||
      (e.kind==='agent:orchestration'&&e.payload?.stalled===true));
+   // Native exact-link recovery is itself a bounded, independently observed
+   // intervention. Count only a confirmed host recovery trace after the
+   // failure; generic page changes and model-routed actions do not qualify.
+   const boundedNativeRecovery=e=>e.kind==='agent:trace'&&
+     ['ok','confirmed'].includes(e.payload?.outcome)&&
+     String(e.payload?.model_route||'').includes('prerequisite:explicit_named_research_link');
    const interventionIndex=problemIndex<0?-1:evs.findIndex((e,i)=>i>problemIndex&&
-     (e.kind==='agent:objective_replan'||(e.kind==='agent:supervisor'&&e.payload?.status==='reviewing')));
+     (e.kind==='agent:objective_replan'||
+      (e.kind==='agent:supervisor'&&e.payload?.status==='reviewing')||
+      boundedNativeRecovery(e)));
    const evidenceIndex=evs.findLastIndex(e=>e.kind==='agent:verification_report'&&
      e.payload.report?.status==='evidence_checked');
    const recoveryVerified=problemIndex>=0&&interventionIndex>problemIndex&&
