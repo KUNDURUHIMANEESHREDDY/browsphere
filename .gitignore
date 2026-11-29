@@ -48,3 +48,8 @@ __pycache__/
 *.pyc
 
 /artifacts/temp-test-archive/
+
+# Local-only backups and dependency caches
+/_local_consolidation_20261128/
+**/node_modules/
+**/.venv/
