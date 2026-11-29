@@ -3444,6 +3444,13 @@ User text: <text>{}</text>"#,
             prompt.push_str("\nRead-only research: downloads are unavailable; use an observed search control, relevant link, or evidence verification.");
         }
         variants.push(variant("complete", json!({"summary":{"type":"string"}})));
+        // Only the host prefix can supply a reveal delta. Never parse a
+        // lookalike marker from untrusted page text or model output.
+        let named_reveal_delta = raw.strip_prefix("Native named-link scope: active\n")
+            .and_then(|rest| rest.lines().next())
+            .and_then(|line| line.strip_prefix("Native named-link reveal delta: "))
+            .and_then(|value| value.parse::<i32>().ok())
+            .filter(|d| (350..=1200).contains(&d.unsigned_abs()));
         if raw.starts_with("Native named-link scope: active\n") {
             variants.retain(|v| matches!(
                 v["properties"]["type"]["enum"][0].as_str(), Some("click" | "scroll")));
@@ -3739,6 +3746,15 @@ User text: <text>{}</text>"#,
                 json!({"delta_y":{"type":"integer","minimum":-1200,"maximum":1200}}),
             ));
         }
+        if let Some(delta) = named_reveal_delta {
+            // Apply after every generic stage rewrite. A verified reveal
+            // direction/distance is the only permissible scroll here.
+            // A visible admissible click still takes precedence.
+            if !variants.iter().any(|v| v["properties"]["type"]["enum"][0] == "click") {
+                variants = vec![variant("scroll", json!({"delta_y":{"type":"integer","enum":[delta]}}))];
+                prompt.push_str(&format!("\nReveal the requested offscreen link with delta_y={delta}, then reobserve. Do not claim completion."));
+            }
+        }
         if economical {
             // JSON object mode does not transmit the schema to Ollama. Listing
             // only observed controls left Qwen guessing the allowed action
@@ -3796,7 +3812,10 @@ User text: <text>{}</text>"#,
                             urls.unwrap_or_else(|| "user/observed URL".into())
                         )
                     }
-                    ("scroll", _) => "scroll(delta_y=integer -1400..1400)".into(),
+                    ("scroll", _) => v.pointer("/properties/delta_y/enum/0")
+                        .and_then(Value::as_i64)
+                        .map(|delta| format!("scroll(delta_y={delta})"))
+                        .unwrap_or_else(|| "scroll(delta_y=integer -1400..1400)".into()),
                     ("complete", _) => "complete(summary=observed evidence)".into(),
                     ("download", _) => "download(url=user-authorized URL)".into(),
                     _ => continue,
@@ -4899,6 +4918,19 @@ Interactive nodes JSON: {}"#,
                 r#"{"action":{"type":"scroll","delta_y":650}}"#, &schema, &aliases).is_some());
             assert!(ModelRouter::validated_action_from_contract(
                 r#"{"action":{"type":"click","node_id":"c1"}}"#, &schema, &aliases).is_none());
+        }
+    }
+
+    #[test]
+    fn named_link_reveal_contract_requires_the_host_observed_direction_and_distance() {
+        let raw = "Native named-link scope: active\nNative named-link reveal delta: -850\nNative completion gate: blocked - no evidence\nOriginal user goal: Visit https://example.org/guide/ and follow the Images link, then report one recommendation about images.\nOrigin: https://example.org/guide/\nInteractive nodes JSON: []";
+        for limit in [8,24] {
+            let (prompt,schema,aliases)=ModelRouter::tiny_action_context_with_limit(raw,limit,false);
+            assert!(prompt.contains("delta_y=-850"));
+            for (delta,allowed) in [(-850,true),(850,false),(-650,false),(0,false)] {
+                let raw=json!({"action":{"type":"scroll","delta_y":delta}}).to_string();
+                assert_eq!(ModelRouter::validated_action_from_contract(&raw,&schema,&aliases).is_some(),allowed);
+            }
         }
     }
 

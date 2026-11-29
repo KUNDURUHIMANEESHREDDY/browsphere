@@ -4268,6 +4268,13 @@ async fn run_browser_loop(
                         vision_context="\nVisual targets were independently matched to current native controls; no screenshot-only facts are accepted.".into();
                     }
                     snapshot = now;
+                    // A fresh visual capture has no host-only proof field.
+                    // Reattach only the cached, independently acquired proof;
+                    // the verifier still matches its source, exact href set
+                    // and expiration against this new observation.
+                    if !private_mode && !is_child && on_requested_compound_source(&goal, &snapshot) {
+                        snapshot.structure.research_redirect = research_redirect_proof.clone();
+                    }
                     orchestrator.observe(&snapshot);
                     for id in visual_points.keys() {
                         if !visual_ids.contains(id) {
@@ -4800,7 +4807,14 @@ async fn run_browser_loop(
         let prompt_payload = format!("Native objective focus: {}\n{prompt_payload}",
             focus.chars().take(380).collect::<String>());
         let prompt_payload = if named_link_scope {
-            format!("Native named-link scope: active\n{prompt_payload}")
+            let reveal = crate::agent::evidence_verifier::research_link_reveal_scroll(&goal,&snapshot)
+                .filter(|action| !run_core.failed_before(action,&snapshot,orchestrator.current)
+                    && !seen_signatures.contains(&action_state_signature(orchestrator.current,action,&snapshot)));
+            if let Some(BrowserAction::Scroll{delta_y}) = reveal {
+                format!("Native named-link scope: active\nNative named-link reveal delta: {delta_y}\n{prompt_payload}")
+            } else {
+                format!("Native named-link scope: active\n{prompt_payload}")
+            }
         } else {
             prompt_payload
         };
