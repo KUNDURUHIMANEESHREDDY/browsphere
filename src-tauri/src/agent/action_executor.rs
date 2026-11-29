@@ -1132,7 +1132,7 @@ mod failure_recovery_execution_tests {
             "the guarded script must not be built by replacing the click call"
         );
         assert!(script.contains("fold(t)===fold(expected.label)"));
-        assert!(script.contains("el.href!==expected.dest"));
+        assert!(script.contains("el.href===expected.dest"));
         assert!(script.contains("candidates.some(a=>!expected.approved_hrefs.includes(a.href)"));
         assert!(script.contains("expected.approved_hrefs.some(h=>!liveHrefs.has(h))"));
         assert!(script.contains("some(requestedMatch)"));

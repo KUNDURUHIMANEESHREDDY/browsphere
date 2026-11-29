@@ -1167,6 +1167,7 @@ mod tests {
         )]);
         p.origin = "https://html.duckduckgo.com/html/?q=PostgreSQL+Constraints+CHECK+NULL".into();
         p.title = "PostgreSQL Constraints CHECK NULL - DuckDuckGo".into();
+        p.text_excerpt = "Search results for PostgreSQL Constraints CHECK NULL documentation from public reference pages.".into();
         p.structure.result_regions = 1;
         p.structure.result_links = 1;
         assert!(matches!(

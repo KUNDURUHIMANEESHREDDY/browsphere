@@ -868,7 +868,7 @@ fn research_link_candidates(
         {
             return None;
         }
-        // Offscreen equivalent links do not create ambiguity, but cannot be clicked.
+        // Offscreen equivalent links do not create ambiguity; the guarded dispatcher may reveal them before clicking.
         // Offscreen rendered anchors remain eligible for the strict native
         // dispatcher, which scrolls the exact already-approved element into
         // view and revalidates it atomically before clicking.
@@ -6391,7 +6391,7 @@ mod named_research_link_receipt_tests {
         );
     }
     #[test]
-    fn equivalent_named_links_accept_distinct_visible_ids_and_exact_destination() {
+    fn equivalent_named_links_accept_distinct_ids_and_offscreen_exact_destination() {
         let mut before = entry();
         let mut duplicate = before.interactive_nodes[0].clone();
         duplicate.node_id = "second".into();
@@ -6412,14 +6412,18 @@ mod named_research_link_receipt_tests {
             .unwrap()
             .in_viewport = false;
         assert!(
-            matches!(research_link_candidate(GOAL,&before),Some((BrowserAction::Click{node_id,..},_)) if node_id=="second")
+            research_link_candidate(GOAL, &before).is_some(),
+            "either exact equivalent may be atomically revealed and clicked"
         );
         before.interactive_nodes[1]
             .bbox
             .as_mut()
             .unwrap()
             .in_viewport = false;
-        assert!(research_link_candidate(GOAL, &before).is_none());
+        assert!(
+            research_link_candidate(GOAL, &before).is_some(),
+            "two rendered offscreen equivalents remain valid when their href class is exact"
+        );
         before.interactive_nodes[1]
             .bbox
             .as_mut()
