@@ -44,6 +44,9 @@ pub struct ProductObservation {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PageStructure {
+    // Native-only proof: never accept this field from webpage observations.
+    #[serde(skip)]
+    pub(crate) research_redirect: Option<super::evidence_verifier::ResearchRedirectProof>,
     pub product: Option<ProductObservation>,
     pub product_heading: Option<String>,
     pub product_price_status: Option<String>,

@@ -2607,6 +2607,9 @@ async fn run_browser_loop(
     }}
     let initial_origin = initial_snapshot.origin.clone();
     let mut snapshot = initial_snapshot;
+    let mut research_redirect_probed = false;
+    let mut research_redirect_proof = None;
+    let mut research_navigation_guard = None;
     let mut seen_signatures: HashSet<String> = HashSet::new();
     let mut prerequisites = crate::agent::prerequisites::PrerequisitePlanner::default();
     let mut replacement = crate::agent::objective_gate::ReplacementPlanner::default();
@@ -3481,6 +3484,23 @@ async fn run_browser_loop(
             break;
         }
 
+        if !private_mode && !is_child && on_requested_compound_source(&goal, &snapshot)
+            && crate::agent::evidence_verifier::research_link_request(&goal).is_some()
+            && crate::agent::multimodal_perception::independent_discovery_allowed(&snapshot)
+        {
+            if !research_redirect_probed
+                && crate::agent::evidence_verifier::needs_research_redirect_proof(&goal, &snapshot)
+            {
+                research_redirect_probed = true;
+                research_redirect_proof = tokio::select! {
+                    _ = cancel.cancelled() => return Ok("cancelled".into()),
+                    proof = crate::agent::evidence_verifier::prove_research_redirects(
+                        &goal, &snapshot, &allowed_domains) => proof,
+                };
+            }
+            snapshot.structure.research_redirect = research_redirect_proof.clone();
+        }
+
         let authentication_blocked = crate::agent::recovery::authentication_gate(&snapshot)
             && requested_navigation_url(&goal).is_none()
             && orchestrator.specialist() != Specialist::Verification;
@@ -4250,6 +4270,27 @@ async fn run_browser_loop(
             named.append(&mut model_controls);
             model_controls = named;
         }
+        // Offer only controls which the native objective gate can actually
+        // dispatch on the explicit entry page. Filtering the full observation
+        // before alias generation avoids inviting repeated denied actions.
+        let named_link_scope = objectives.active()
+            && crate::agent::deliberation::read_only(&goal)
+            && on_requested_compound_source(&goal, &snapshot)
+            && crate::agent::evidence_verifier::research_link_request(&goal).is_some();
+        if named_link_scope {
+            model_controls = snapshot.interactive_nodes.iter().filter(|node| {
+                let action = BrowserAction::Click {
+                    node_id: node.node_id.clone(),
+                    element_label: node.label.clone(),
+                    is_submit: node.is_submit,
+                };
+                crate::agent::evidence_verifier::research_link_dispatch_target(
+                    &goal, &snapshot, &action).is_some()
+                    && crate::agent::objective_gate::check(
+                        &goal, &initial_origin, &snapshot, &objectives, &action).is_ok()
+                    && !run_core.failed_before(&action, &snapshot, orchestrator.current)
+            }).cloned().collect();
+        }
         model_controls.truncate(36);
         let safe_excerpt = sanitize_untrusted_page_text(&snapshot.text_excerpt, 2400);
         let page_profile = crate::agent::page_understanding::classify(&snapshot);
@@ -4619,6 +4660,11 @@ async fn run_browser_loop(
             .unwrap_or("No adaptive recovery objective active");
         let plan_progress = orchestrator.plan_progress();
         let prompt_payload = format!("Native media state: {media_state}. If media is buffering or unavailable, do not repeatedly scroll or claim playback. Recover using a different observed control or video only; never invent a URL.\nNative completion gate: {completion_gate}\nPlan progress: {plan_progress}\nSemantic task: {semantic_hint}\nAdaptive recovery objective: {replan_hint}\n{}\nTask state: {task_state}\nProgress assessment: {}\nPreferred live IDs JSON: {}\nAllowed navigation JSON: {}\nFailed choices JSON: {}\n{recovery_directive}\n{prompt_payload}{vision_context}",requirements.hint(),assessment.hint(),serde_json::to_string(&preferred_ids).unwrap_or_default(),serde_json::to_string(&navigation).unwrap_or_default(),serde_json::to_string(&failed_choices).unwrap_or_default());
+        let prompt_payload = if named_link_scope {
+            format!("Native named-link scope: active\n{prompt_payload}")
+        } else {
+            prompt_payload
+        };
         let _ = app.emit(
             "agent:activity",
             serde_json::json!({
@@ -7273,12 +7319,22 @@ async fn run_browser_loop(
                 &BrowserAction::Navigate { url: dest.clone() },
                 &allowed_domains,
             );
-            if !matches!(destination_policy, PolicyDecision::Allow) || cancel.is_cancelled() {
+            let navigation_hops = crate::agent::evidence_verifier::research_link_navigation_hops(&goal, &snapshot, dest);
+            if !matches!(destination_policy, PolicyDecision::Allow) || cancel.is_cancelled()
+                || navigation_hops.is_none()
+            {
                 (
                     false,
                     "DENIED: named research destination not authorized".into(),
                 )
+            } else if research_navigation_guard.is_some() {
+                (false, "DENIED: named research navigation already dispatched; reobserve without replay".into())
             } else {
+                research_navigation_guard = navigation_hops.and_then(|hops|
+                    crate::agent::action_executor::ResearchNavigationGuard::acquire(&webview_label, hops));
+                if research_navigation_guard.is_none() {
+                    anyhow::bail!("Named research navigation guard unavailable");
+                }
                 let result = crate::agent::action_executor::execute_research_link(
                     &app,
                     &webview_label,
@@ -7286,6 +7342,10 @@ async fn run_browser_loop(
                     &snapshot.origin,
                     dest,
                     element_label,
+                    &crate::agent::evidence_verifier::research_link_request(&goal)
+                        .map(|(_, label)| label).unwrap_or_default(),
+                    &crate::agent::evidence_verifier::research_link_approved_hrefs(&goal, &snapshot)
+                        .unwrap_or_default(),
                 )
                 .await;
                 (

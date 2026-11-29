@@ -1150,6 +1150,7 @@ async fn open_or_navigate_tab_inner(
 
     let itp_for_nav = state.itp.clone();
     let app_for_nav = app.clone();
+    let label_for_nav = label.clone();
     let app_for_popups = app.clone();
     let app_for_permissions = app.clone();
     let tab_id_for_permissions = tab_id.clone();
@@ -1166,6 +1167,7 @@ async fn open_or_navigate_tab_inner(
     let db_for_dl = state.db.clone();
     let private_download = is_private.unwrap_or(false);
     let app_for_dl = app.clone();
+    let label_for_dl = label.clone();
 
     let guard_script = state.itp.build_network_guard_script();
     let is_dark = state.tabs.dark_mode.load(Ordering::Relaxed);
@@ -1232,6 +1234,9 @@ async fn open_or_navigate_tab_inner(
             }
         })
         .on_navigation(move |nav_url| {
+            if !agent::action_executor::research_navigation_allowed(&label_for_nav, nav_url) {
+                return false;
+            }
             let allowed = itp_for_nav.allow_navigation(nav_url);
             if !allowed {
                 let host = nav_url.host_str().unwrap_or("unknown").to_string();
@@ -1250,6 +1255,9 @@ async fn open_or_navigate_tab_inner(
         .on_download(move |_webview, event| {
             match event {
                 DownloadEvent::Requested { url, destination } => {
+                    if !agent::action_executor::research_download_allowed(&label_for_dl) {
+                        return false;
+                    }
                     let raw_name = destination
                         .file_name()
                         .and_then(|n| n.to_str())

@@ -16,6 +16,45 @@ pub struct ActionResult {
     pub detail: String,
 }
 
+// WebView2 calls the native navigation callback for top-level navigation
+// starts, including redirects. Keep this exact allowlist for the active
+// task's lifetime, not merely until the JavaScript click returns.
+type ResearchNavScopes = std::collections::HashMap<String, (Uuid, std::collections::BTreeSet<String>)>;
+static RESEARCH_NAV_SCOPES: std::sync::LazyLock<std::sync::Mutex<ResearchNavScopes>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(ResearchNavScopes::new()));
+
+pub(crate) struct ResearchNavigationGuard {
+    tab: String,
+    token: Uuid,
+}
+impl ResearchNavigationGuard {
+    pub(crate) fn acquire(tab: &str, hops: std::collections::BTreeSet<String>) -> Option<Self> {
+        if hops.is_empty() { return None; }
+        let mut scopes = RESEARCH_NAV_SCOPES.lock().ok()?;
+        if scopes.contains_key(tab) { return None; }
+        let token = Uuid::new_v4();
+        scopes.insert(tab.to_owned(), (token, hops));
+        Some(Self { tab: tab.to_owned(), token })
+    }
+}
+impl Drop for ResearchNavigationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut scopes) = RESEARCH_NAV_SCOPES.lock() {
+            if scopes.get(&self.tab).is_some_and(|(token, _)| *token == self.token) {
+                scopes.remove(&self.tab);
+            }
+        }
+    }
+}
+pub(crate) fn research_download_allowed(tab: &str) -> bool {
+    RESEARCH_NAV_SCOPES.lock().is_ok_and(|scopes| !scopes.contains_key(tab))
+}
+
+pub(crate) fn research_navigation_allowed(tab: &str, url: &url::Url) -> bool {
+    let Ok(scopes) = RESEARCH_NAV_SCOPES.lock() else { return false; };
+    scopes.get(tab).is_none_or(|(_, hops)| hops.contains(url.as_str()))
+}
+
 fn build_click_script(request_id: Uuid, node_id: &str) -> String {
     build_click_script_at(request_id, node_id, None)
 }
@@ -638,8 +677,8 @@ pub(super) fn workflow_link_script(node_id: &str, source: &str, dest: &str, labe
 /// the same synchronous dispatch. Do not export raw hrefs or query strings.
 /// Authored directly: patching a different script by string replacement would
 /// silently drift if the base script changed.
-fn research_link_script(node_id: &str, source: &str, dest: &str, label: &str) -> String {
-    let data = serde_json::json!({"id":node_id,"source":source,"dest":dest,"label":label});
+fn research_link_script(node_id: &str, source: &str, dest: &str, label: &str, requested_label: &str, approved_hrefs: &[String]) -> String {
+    let data = serde_json::json!({"id":node_id,"source":source,"dest":dest,"label":label,"requested_label":requested_label,"approved_hrefs":approved_hrefs});
     format!(
         r#"(function(){{
       const expected={data};
@@ -650,6 +689,16 @@ fn research_link_script(node_id: &str, source: &str, dest: &str, label: &str) ->
       const el=nodes[0];
       const normal=s=>String(s||"").replace(/\s+/g," ").trim();
       const fold=s=>normal(s).toLowerCase();
+      // Recheck the ENTIRE host-approved label class, including numbered
+      // documentation labels and the generic " documentation" suffix.
+      const requested=fold(expected.requested_label);
+      const requestedMatch=t=>{{
+        const value=fold(t);
+        const ordinal=value.match(/^([0-9]+(?:\.[0-9]+)*\.) (.+)$/);
+        const labels=ordinal&&ordinal[1].length<=17?[value,ordinal[2]]:[value];
+        const base=requested.endsWith(" documentation")?requested.slice(0,-14):"";
+        return labels.some(v=>v===requested||(base.length>=3&&v===base));
+      }};
       if(el.tagName!=="A"||!el.isConnected||el.href!==expected.dest||
         el.hasAttribute("download")||el.hasAttribute("onclick")||
         (el.target&&el.target.toLowerCase()!=="_self")||
@@ -669,8 +718,11 @@ fn research_link_script(node_id: &str, source: &str, dest: &str, label: &str) ->
           !a.closest('[hidden],[aria-hidden="true"],[inert]');
       }};
       const candidates=Array.from(document.querySelectorAll('a')).filter(a=>
-        visible(a)&&[a.innerText,a.getAttribute("aria-label"),a.title].some(t=>fold(t)===fold(expected.label)));
-      if(!candidates.includes(el)||candidates.some(a=>a.href!==expected.dest||
+        visible(a)&&[a.innerText,a.getAttribute("aria-label"),a.title].some(requestedMatch));
+      const liveHrefs=new Set(candidates.map(a=>a.href));
+      if(!candidates.includes(el)||liveHrefs.size!==expected.approved_hrefs.length||
+        expected.approved_hrefs.some(h=>!liveHrefs.has(h))||
+        candidates.some(a=>!expected.approved_hrefs.includes(a.href)||
         a.hasAttribute("download")||a.hasAttribute("onclick")||
         (a.target&&a.target.toLowerCase()!=="_self")||
         a.closest('form,[contenteditable=true]')||a.matches('[aria-disabled=true]')))return stop();
@@ -686,11 +738,13 @@ pub async fn execute_research_link(
     source: &str,
     dest: &str,
     label: &str,
+    requested_label: &str,
+    approved_hrefs: &[String],
 ) -> ActionResult {
     match crate::agent::native_eval::eval_json(
         app,
         tab,
-        research_link_script(node_id, source, dest, label),
+        research_link_script(node_id, source, dest, label, requested_label, approved_hrefs),
         3000,
     )
     .await
@@ -1024,12 +1078,37 @@ mod failure_recovery_execution_tests {
         assert!(script.contains("location.href!==scope[0]"));
     }
     #[test]
+    fn research_navigation_scope_blocks_unproven_hops_and_releases_on_drop() {
+        let tab = format!("test-research-{}", Uuid::new_v4());
+        let other = format!("test-other-{}", Uuid::new_v4());
+        let raw = url::Url::parse("https://example.org/guide/alias.html").unwrap();
+        let canonical = url::Url::parse("https://example.org/guide/target/").unwrap();
+        let unrelated = url::Url::parse("https://example.org/guide/unrelated/").unwrap();
+        let offsite = url::Url::parse("https://other.example.org/guide/target/").unwrap();
+        let hops = [raw.to_string(),canonical.to_string()].into_iter().collect();
+        let guard = ResearchNavigationGuard::acquire(&tab, hops).unwrap();
+        assert!(research_navigation_allowed(&tab, &raw));
+        assert!(research_navigation_allowed(&tab, &canonical));
+        assert!(!research_navigation_allowed(&tab, &unrelated));
+        assert!(!research_navigation_allowed(&tab, &offsite));
+        assert!(!research_download_allowed(&tab));
+        assert!(research_navigation_allowed(&other, &offsite));
+        assert!(research_download_allowed(&other));
+        assert!(ResearchNavigationGuard::acquire(&tab, [unrelated.to_string()].into_iter().collect()).is_none());
+        drop(guard);
+        assert!(research_navigation_allowed(&tab, &offsite));
+        assert!(research_download_allowed(&tab));
+    }
+
+    #[test]
     fn research_link_script_is_constructed_without_string_replacement() {
         let script = research_link_script(
             "link",
             "https://example.org/guide/",
             "https://example.org/guide/images/",
             "Informative Images",
+            "Informative Images documentation",
+            &["https://example.org/guide/images/".to_string()],
         );
         assert!(
             !script.contains(r#".replace(".includes(expected.label)"#),
@@ -1041,7 +1120,11 @@ mod failure_recovery_execution_tests {
         );
         assert!(script.contains("fold(t)===fold(expected.label)"));
         assert!(script.contains("el.href!==expected.dest"));
-        assert!(script.contains("candidates.some(a=>a.href!==expected.dest"));
+        assert!(script.contains("candidates.some(a=>!expected.approved_hrefs.includes(a.href)"));
+        assert!(script.contains("expected.approved_hrefs.some(h=>!liveHrefs.has(h))"));
+        assert!(script.contains("some(requestedMatch)"));
+        assert!(script.contains("expected.requested_label"));
+        assert!(script.contains("ordinal[1].length<=17"));
         assert!(script.contains("document.elementFromPoint"));
         assert!(script.contains("location.href!==expected.source"));
         assert!(script.contains("success:true"));

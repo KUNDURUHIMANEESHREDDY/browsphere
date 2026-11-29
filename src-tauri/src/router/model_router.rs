@@ -1206,7 +1206,8 @@ User text: <text>{}</text>"#,
                 .take(14)
                 .collect();
             if !ids.is_empty() {
-                return json!({"type":"object","additionalProperties":false,"required":["ids"],"properties":{"ids":{"type":"array","items":{"type":"string","enum":ids},"minItems":0,"maxItems":3,"uniqueItems":true}}});
+                let max_items = if payload["max_selected_ids"] == 1 { 1 } else { 3 };
+                return json!({"type":"object","additionalProperties":false,"required":["ids"],"properties":{"ids":{"type":"array","items":{"type":"string","enum":ids},"minItems":0,"maxItems":max_items,"uniqueItems":true}}});
             }
         }
         if system == crate::lucia_prompts::VERIFIER_SYSTEM {
@@ -1966,7 +1967,7 @@ User text: <text>{}</text>"#,
             !candidates.is_empty(),
             "No relevant observed linked-source passage candidates"
         );
-        let payload = ev::bound_passage_payload(goal, sources, &candidates).to_string();
+        let payload = ev::linked_passage_payload(goal, sources, &candidates).to_string();
         let selector = self.structured_route_for_origin(&source.url);
         let raw = tokio::time::timeout(
             Duration::from_secs(55),
@@ -1980,56 +1981,26 @@ User text: <text>{}</text>"#,
         let report = match ev::linked_selection_report(goal, receipt, source, &candidates, &raw) {
             Ok(report) => report,
             Err(reason) => {
-                // Retry only after a completed inference returned rejected IDs.
-                // A timeout or transport failure above never triggers a second model.
-                let alternate=selector.installed_reference_escalation(&source.url).await
-                    .map_err(|e|anyhow::anyhow!("Linked passage selection rejected; configured alternate unavailable: {e}"))?;
-                let mut retry =
-                    ev::bound_passage_retry_payload(goal, sources, &candidates, &reason);
-                if let Ok(previous) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    let rejected: Vec<_> = previous["ids"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|id| id.as_str())
-                        .filter(|id| candidates.iter().any(|c| c.id == *id))
-                        .collect();
-                    retry["rejected_candidate_ids"] = serde_json::json!(rejected);
-                    let remaining: Vec<_> = candidates
-                        .iter()
-                        .filter(|c| !rejected.contains(&c.id.as_str()))
-                        .cloned()
-                        .collect();
-                    anyhow::ensure!(
-                        !remaining.is_empty(),
-                        "No distinct observed passage remains after rejection"
-                    );
-                    let retry_payload = ev::bound_passage_payload(goal, sources, &remaining);
-                    retry["candidates"] = retry_payload["candidates"].clone();
-                    let raw = tokio::time::timeout(
-                        Duration::from_secs(55),
-                        alternate.model_structured_response(
-                            crate::lucia_prompts::PASSAGE_SELECTOR_SYSTEM,
-                            &retry.to_string(),
-                            creds,
-                        ),
-                    )
-                    .await??;
-                    ev::linked_selection_report(goal, receipt, source, &remaining, &raw)
-                        .map_err(anyhow::Error::msg)?
-                } else {
-                    let raw = tokio::time::timeout(
-                        Duration::from_secs(55),
-                        alternate.model_structured_response(
-                            crate::lucia_prompts::PASSAGE_SELECTOR_SYSTEM,
-                            &retry.to_string(),
-                            creds,
-                        ),
-                    )
-                    .await??;
-                    ev::linked_selection_report(goal, receipt, source, &candidates, &raw)
-                        .map_err(anyhow::Error::msg)?
-                }
+                // One bounded correction even when only the selected model is
+                // installed. Do not discard good candidates merely because
+                // the previous response had malformed JSON or wrong cardinality.
+                let alternate = selector.installed_reference_escalation(&source.url)
+                    .await.unwrap_or_else(|_| selector.clone());
+                let rejected = ev::rejected_linked_passage_id(&raw, &candidates);
+                let remaining: Vec<_> = candidates.iter()
+                    .filter(|c| rejected.as_deref() != Some(c.id.as_str()))
+                    .cloned().collect();
+                anyhow::ensure!(!remaining.is_empty(),
+                    "No distinct observed passage remains after rejection");
+                let mut retry = ev::linked_passage_payload(goal, sources, &remaining);
+                retry["previous_selection_rejected"] = json!(reason.chars().take(220).collect::<String>());
+                retry["retry_instruction"] = json!("Return only one directly supporting observed passage ID, or an empty ids array when no passage answers the question. Never invent evidence.");
+                let raw = tokio::time::timeout(Duration::from_secs(55),
+                    alternate.model_structured_response(
+                        crate::lucia_prompts::PASSAGE_SELECTOR_SYSTEM,
+                        &retry.to_string(), creds)).await??;
+                ev::linked_selection_report(goal, receipt, source, &remaining, &raw)
+                    .map_err(anyhow::Error::msg)?
             }
         };
         let payload = semantic_evidence_review::payload(goal, false, sources, &report)?;
@@ -2646,7 +2617,8 @@ User text: <text>{}</text>"#,
                 };
                 // Retry invalid JSON-mode actions with the real native grammar,
                 // not another unconstrained guess. No new alias is introduced.
-                let format = Self::local_action_format(bounded, attempt, schema_rejected, &action_schema);
+                let named_link_scope = prompt_payload.starts_with("Native named-link scope: active\n");
+                let format = Self::local_action_format(bounded && !named_link_scope, attempt, schema_rejected, &action_schema);
                 let mut body = json!({
                     "model": self.config.ollama_model,
                     "system": system_prompt,
@@ -3437,6 +3409,18 @@ User text: <text>{}</text>"#,
             prompt.push_str("\nRead-only research: downloads are unavailable; use an observed search control, relevant link, or evidence verification.");
         }
         variants.push(variant("complete", json!({"summary":{"type":"string"}})));
+        if raw.starts_with("Native named-link scope: active\n") {
+            variants.retain(|v| matches!(
+                v["properties"]["type"]["enum"][0].as_str(), Some("click" | "scroll")));
+            if !clicks.is_empty() {
+                // The host supplied only independently admissible fresh
+                // anchors. Keep the model responsible for the selected ID.
+                variants = vec![variant("click", json!({"node_id":ids(&clicks)}))];
+                prompt.push_str("\nOpen one of the observed native-admissible requested link controls now.");
+            } else {
+                prompt.push_str("\nNo requested link is currently admissible; scroll to inspect the page. Do not guess or complete.");
+            }
+        }
         // Narrow an explicit entry stage to its one observable prerequisite.
         // Do not apply this to generic browse, research, or search-result stages.
         let objective = raw
@@ -4800,6 +4784,40 @@ Interactive nodes JSON: {}"#,
             )
             .1
         ));
+    }
+
+    #[test]
+    fn named_link_scope_advertises_only_native_admissible_clicks_or_scroll() {
+        let raw = "Native named-link scope: active\nNative completion gate: blocked - no evidence\nOriginal user goal: Visit https://example.org/guide/ and follow the Images link, then report one recommendation about images.\nOrigin: https://example.org/guide/\nInteractive nodes JSON: [{\"node_id\":\"safe\",\"tag\":\"a\",\"role\":\"link\",\"label\":\"Images\",\"is_sensitive\":false,\"is_submit\":false}]";
+        for limit in [8, 24] {
+            let (_, schema, aliases) = ModelRouter::tiny_action_context_with_limit(raw, limit, false);
+            assert!(ModelRouter::validated_action_from_contract(
+                r#"{"action":{"type":"click","node_id":"c1"}}"#, &schema, &aliases).is_some());
+            for bad in [
+                r#"{"action":{"type":"type_text","node_id":"c1","text":"irrelevant"}}"#,
+                r#"{"action":{"type":"click","node_id":"c99"}}"#,
+                r#"{"action":{"type":"complete","summary":"done"}}"#,
+                r#"{"action":{"type":"navigate","url":"https://example.org/guide/"}}"#,
+            ] {
+                assert!(ModelRouter::validated_action_from_contract(bad, &schema, &aliases).is_none());
+            }
+            let empty = raw.split("Interactive nodes JSON:").next().unwrap().to_owned()
+                + "Interactive nodes JSON: []";
+            let (_, schema, aliases) = ModelRouter::tiny_action_context_with_limit(&empty, limit, false);
+            assert!(ModelRouter::validated_action_from_contract(
+                r#"{"action":{"type":"scroll","delta_y":650}}"#, &schema, &aliases).is_some());
+            assert!(ModelRouter::validated_action_from_contract(
+                r#"{"action":{"type":"click","node_id":"c1"}}"#, &schema, &aliases).is_none());
+        }
+    }
+
+    #[test]
+    fn linked_passage_schema_matches_native_single_id_contract() {
+        let payload = json!({"max_selected_ids":1,"candidates":[{"id":"p1"},{"id":"p2"}]});
+        let schema = ModelRouter::structured_schema(crate::lucia_prompts::PASSAGE_SELECTOR_SYSTEM, &payload.to_string());
+        assert_eq!(schema["properties"]["ids"]["maxItems"], 1);
+        assert_eq!(schema["properties"]["ids"]["minItems"], 0);
+        assert_eq!(schema["properties"]["ids"]["items"]["enum"], json!(["p1","p2"]));
     }
 
     #[test]

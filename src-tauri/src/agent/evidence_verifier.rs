@@ -661,6 +661,148 @@ pub(crate) fn research_link_label_matches(requested: &str, observed: &str) -> bo
     matches(&observed) || matches(without_ordinal)
 }
 
+/// Native, short-lived redirect evidence. Never serialized into DOM data.
+#[derive(Clone, Debug)]
+pub(crate) struct ResearchRedirectProof {
+    source: String,
+    label: String,
+    hrefs: std::collections::BTreeSet<String>,
+    hops: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    canonical: String,
+    created: std::time::Instant,
+}
+
+fn research_href_set(goal: &str, page: &DomSnapshot) -> Option<(Url, String, std::collections::BTreeSet<String>)> {
+    let (entry, label) = research_link_request(goal)?;
+    let actual = web_url(&page.origin)?;
+    if check_navigation_result(entry.as_str(), page).is_err()
+        || actual.origin() != entry.origin()
+        || !super::multimodal_perception::independent_discovery_allowed(page)
+    { return None; }
+    let mut hrefs = std::collections::BTreeSet::new();
+    for node in page.interactive_nodes.iter().filter(|n| n.tag.eq_ignore_ascii_case("a") && research_link_label_matches(&label, &n.label)) {
+        if !super::browser_skills::public_control(node)
+            || !super::workflow::public_link_label(&node.label)
+            || page.interactive_nodes.iter().filter(|n| n.node_id == node.node_id).count() != 1
+        { return None; }
+        let dest = super::workflow::workflow_public_url(node.href.as_deref()?).ok()?;
+        if !research_link_path_allowed(&entry, &dest) || dest == actual { return None; }
+        hrefs.insert(dest.to_string());
+    }
+    if hrefs.is_empty() || hrefs.len() > 4 { return None; }
+    Some((entry, label, hrefs))
+}
+
+fn research_canonical_target(goal: &str, page: &DomSnapshot) -> Option<String> {
+    let (entry, label, hrefs) = research_href_set(goal, page)?;
+    if hrefs.len() == 1 { return hrefs.into_iter().next(); }
+    let proof = page.structure.research_redirect.as_ref()?;
+    let canonical = super::workflow::workflow_public_url(&proof.canonical).ok()?;
+    if proof.source != page.origin || proof.label != label || proof.hrefs != hrefs
+        || proof.created.elapsed() > std::time::Duration::from_secs(90)
+        || !research_link_path_allowed(&entry, &canonical) { return None; }
+    Some(proof.canonical.clone())
+}
+
+pub fn research_link_approved_hrefs(goal: &str, page: &DomSnapshot) -> Option<Vec<String>> {
+    research_canonical_target(goal, page)?;
+    Some(research_href_set(goal, page)?.2.into_iter().collect())
+}
+
+// Conservative IPv4-only public resolution. Pin the checked address for
+// all requests; do not trust proxy or automatic redirect configuration.
+fn public_research_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a,b,c,_] = ip.octets();
+    !(a == 0 || a == 10 || a == 127 || a >= 224
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 169 && b == 254) || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && (b == 0 || b == 168 || (b == 88 && c == 99)))
+        || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
+        || (a == 203 && b == 0 && c == 113))
+}
+
+/// Exact URLs permitted in a single native named-link navigation.
+pub(crate) fn research_link_navigation_hops(goal: &str, page: &DomSnapshot, raw: &str) -> Option<std::collections::BTreeSet<String>> {
+    let canonical = research_canonical_target(goal, page)?;
+    let (_, _, hrefs) = research_href_set(goal, page)?;
+    if !hrefs.contains(raw) { return None; }
+    if hrefs.len() == 1 { return Some(hrefs); }
+    let proof = page.structure.research_redirect.as_ref()?;
+    let hops = proof.hops.get(raw)?;
+    if !hops.contains(raw) || !hops.contains(&canonical) { return None; }
+    Some(hops.clone())
+}
+
+fn permitted_research_redirect(entry: &Url, source: &str, url: &Url, allowed_domains: &[String]) -> bool {
+    super::workflow::workflow_public_url(url.as_str()).is_ok()
+        && !url.path().contains('%')
+        && research_link_path_allowed(entry, url)
+        && matches!(super::policy::evaluate_policy(source,
+            &BrowserAction::Navigate { url: url.to_string() }, allowed_domains).1,
+            super::policy::PolicyDecision::Allow)
+}
+
+/// No browser cookies, credentials, referrer, proxy or response body.
+/// Bounded same-origin HEAD requests; unsupported HEAD fails closed.
+pub(crate) fn needs_research_redirect_proof(goal: &str, page: &DomSnapshot) -> bool {
+    research_href_set(goal, page).is_some_and(|(_, _, hrefs)| hrefs.len() > 1)
+        && research_canonical_target(goal, page).is_none()
+}
+
+pub(crate) async fn prove_research_redirects(
+    goal: &str, page: &DomSnapshot, allowed_domains: &[String],
+) -> Option<ResearchRedirectProof> {
+    let (entry, label, hrefs) = research_href_set(goal, page)?;
+    if hrefs.len() < 2 { return None; }
+    for raw in &hrefs {
+        if !permitted_research_redirect(&entry, &page.origin, &Url::parse(raw).ok()?, allowed_domains) {
+            return None;
+        }
+    }
+    let (canonical, hops) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let host = entry.host_str()?;
+        let resolved = tokio::net::lookup_host((host, 443)).await.ok()?;
+        let addresses: Vec<_> = resolved.filter(|a| a.is_ipv4()).collect();
+        if addresses.is_empty() || addresses.iter().any(|a| match a.ip() {
+            std::net::IpAddr::V4(ip) => !public_research_ipv4(ip), _ => true,
+        }) { return None; }
+        let client = reqwest::Client::builder().no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(host, addresses[0])
+            .timeout(std::time::Duration::from_secs(3)).build().ok()?;
+        let mut common = None;
+        let mut hops = std::collections::BTreeMap::new();
+        for raw in &hrefs {
+            let mut url = Url::parse(raw).ok()?;
+            let mut visited = std::collections::BTreeSet::new();
+            let mut terminal = None;
+            for _ in 0..=3 {
+                if !permitted_research_redirect(&entry, &page.origin, &url, allowed_domains)
+                    || !visited.insert(url.to_string()) { return None; }
+                let response = client.head(url.clone()).send().await.ok()?;
+                if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                    let next = response.headers().get(reqwest::header::LOCATION)?.to_str().ok()?;
+                    url = url.join(next).ok()?;
+                    continue;
+                }
+                if response.status() != reqwest::StatusCode::OK
+                    || !response.headers().get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|s| s.split(';').next().is_some_and(|t| t.trim().eq_ignore_ascii_case("text/html")))
+                { return None; }
+                terminal = Some(url.to_string());
+                break;
+            }
+            let final_url = terminal?;
+            if common.as_ref().is_some_and(|previous| previous != &final_url) { return None; }
+            common = Some(final_url);
+            hops.insert(raw.clone(), visited);
+        }
+        Some((common?, hops))
+    }).await.ok()??;
+    Some(ResearchRedirectProof { source: page.origin.clone(), label, hrefs, hops, canonical, created: std::time::Instant::now() })
+}
+
 /// Equivalent observed anchors are admissible only if all matching controls
 /// have one identical safe destination. The dispatch path independently checks
 /// the unredacted live hrefs; snapshots alone cannot prove URL equivalence.
@@ -676,7 +818,7 @@ fn research_link_candidates(
     {
         return None;
     }
-    let mut destination = None;
+    let canonical = research_canonical_target(goal, page)?;
     let mut actions = Vec::new();
     for node in page
         .interactive_nodes
@@ -697,13 +839,10 @@ fn research_link_candidates(
         let dest = super::workflow::workflow_public_url(node.href.as_deref()?).ok()?;
         if !research_link_path_allowed(&entry, &dest)
             || dest == actual
-            || destination
-                .as_ref()
-                .is_some_and(|previous| previous != &dest)
+
         {
             return None;
         }
-        destination = Some(dest);
         // Offscreen equivalent links do not create ambiguity, but cannot be clicked.
         if !node
             .bbox
@@ -726,7 +865,7 @@ fn research_link_candidates(
     if actions.is_empty() {
         return None;
     }
-    Some((actions, destination?.to_string()))
+    Some((actions, canonical))
 }
 
 pub fn research_link_candidate(goal: &str, page: &DomSnapshot) -> Option<(BrowserAction, String)> {
@@ -740,8 +879,10 @@ pub fn research_link_candidate_where(
     page: &DomSnapshot,
     allowed: impl Fn(&BrowserAction) -> bool,
 ) -> Option<(BrowserAction, String)> {
-    let (actions, dest) = research_link_candidates(goal, page)?;
-    Some((actions.into_iter().find(allowed)?, dest))
+    let (actions, _) = research_link_candidates(goal, page)?;
+    let action = actions.into_iter().find(allowed)?;
+    let dest = research_link_dispatch_target(goal, page, &action)?;
+    Some((action, dest))
 }
 
 /// If the exact user-requested named research link is safely observed but is
@@ -758,7 +899,7 @@ pub fn research_link_reveal_scroll(goal: &str, page: &DomSnapshot) -> Option<Bro
     {
         return None;
     }
-    let mut destination = None;
+    research_canonical_target(goal, page)?;
     let mut nearest_y: Option<f64> = None;
     let mut matched = false;
     for node in page
@@ -781,13 +922,10 @@ pub fn research_link_reveal_scroll(goal: &str, page: &DomSnapshot) -> Option<Bro
         let dest = super::workflow::workflow_public_url(node.href.as_deref()?).ok()?;
         if !research_link_path_allowed(&entry, &dest)
             || dest == actual
-            || destination
-                .as_ref()
-                .is_some_and(|previous| previous != &dest)
+
         {
             return None;
         }
-        destination = Some(dest);
         let action = BrowserAction::Click {
             node_id: node.node_id.clone(),
             element_label: node.label.clone(),
@@ -812,7 +950,7 @@ pub fn research_link_reveal_scroll(goal: &str, page: &DomSnapshot) -> Option<Bro
             _ => rect.y,
         });
     }
-    if !matched || destination.is_none() {
+    if !matched {
         return None;
     }
     let y = nearest_y?;
@@ -833,16 +971,19 @@ pub fn research_link_dispatch_target(
     page: &DomSnapshot,
     action: &BrowserAction,
 ) -> Option<String> {
-    let (actions, dest) = research_link_candidates(goal, page)?;
-    actions
+    let (actions, _) = research_link_candidates(goal, page)?;
+    let matched = actions
         .iter()
         .any(|candidate| {
             matches!((candidate,action),
         (BrowserAction::Click{node_id:a,element_label:la,is_submit:false},
          BrowserAction::Click{node_id:b,element_label:lb,is_submit:false})
             if a==b && normalized(la)==normalized(lb))
-        })
-        .then_some(dest)
+        });
+    if !matched { return None; }
+    let BrowserAction::Click { node_id, .. } = action else { return None };
+    let node = page.interactive_nodes.iter().find(|node| node.node_id == *node_id)?;
+    Some(super::workflow::workflow_public_url(node.href.as_deref()?).ok()?.to_string())
 }
 
 /// Not a model field: only the host action/readback path creates this receipt.
@@ -858,7 +999,8 @@ impl ResearchLinkReceipt {
         after: &DomSnapshot,
         action: &BrowserAction,
     ) -> Option<Self> {
-        let target = research_link_dispatch_target(goal, before, action)?;
+        research_link_dispatch_target(goal, before, action)?;
+        let target = research_canonical_target(goal, before)?;
         if before.origin == after.origin
             || super::workflow::workflow_public_url(&after.origin).ok()
                 != super::workflow::workflow_public_url(&target).ok()
@@ -986,6 +1128,27 @@ pub fn bound_passage_payload(
     serde_json::json!({"original_goal":goal.chars().take(1800).collect::<String>(),"candidates":rows,
         "selection_rule":if single_recommendation(goal){"Choose exactly one directly supporting passage ID."}
             else{"Choose one to three directly supporting passage IDs."}})
+}
+
+/// Named-link reports require exactly one selected passage. Give the same
+/// cardinality to the provider decoder and to every retry prompt.
+pub fn linked_passage_payload(
+    goal: &str, sources: &[SourceEvidence], candidates: &[BoundPassage],
+) -> serde_json::Value {
+    let mut payload = bound_passage_payload(goal, sources, candidates);
+    payload["max_selected_ids"] = serde_json::json!(1);
+    payload["selection_rule"] = serde_json::json!(
+        "Choose exactly one directly supporting passage ID, or zero if none answers the question.");
+    payload
+}
+
+/// Only remove an actual, singly selected candidate that failed verification.
+/// Malformed, multiple, unknown or empty selections do not reject candidates.
+pub fn rejected_linked_passage_id(raw: &str, candidates: &[BoundPassage]) -> Option<String> {
+    let selection: PassageSelection = serde_json::from_str(raw).ok()?;
+    if selection.ids.len() != 1 { return None; }
+    let id = selection.ids.into_iter().next()?;
+    candidates.iter().any(|c| c.id == id).then_some(id)
 }
 
 /// Retry a rejected selection with the native verifier's reason, without
@@ -6133,6 +6296,19 @@ mod named_research_link_receipt_tests {
         }
     }
     #[test]
+    fn linked_selection_retry_preserves_candidates_after_cardinality_error() {
+        let source = src(&destination());
+        let candidates = bound_passages(GOAL, std::slice::from_ref(&source));
+        let id = &candidates[0].id;
+        let payload = linked_passage_payload(GOAL, std::slice::from_ref(&source), &candidates);
+        assert_eq!(payload["max_selected_ids"], 1);
+        assert_eq!(rejected_linked_passage_id(&serde_json::json!({"ids":[id]}).to_string(), &candidates).as_deref(), Some(id.as_str()));
+        assert!(rejected_linked_passage_id(&serde_json::json!({"ids":[id,id]}).to_string(), &candidates).is_none());
+        assert!(rejected_linked_passage_id(r#"{"ids":["forged"]}"#, &candidates).is_none());
+        assert!(rejected_linked_passage_id("invalid JSON", &candidates).is_none());
+    }
+
+    #[test]
     fn source_handoff_requires_exact_click_and_native_destination_capture() {
         let before = entry();
         let after = destination();
@@ -6213,6 +6389,58 @@ mod named_research_link_receipt_tests {
         before.interactive_nodes[0].href = None;
         assert!(research_link_candidate(GOAL, &before).is_none());
     }
+    #[test]
+    fn redirect_proof_binds_complete_href_set_and_observed_terminal() {
+        let mut before = entry();
+        let after = destination();
+        let mut alias = before.interactive_nodes[0].clone();
+        alias.node_id = "alias".into();
+        alias.href = Some("https://example.org/guide/images.html".into());
+        before.interactive_nodes.push(alias);
+        assert!(research_link_candidate(GOAL, &before).is_none());
+        let (_, label, hrefs) = research_href_set(GOAL, &before).unwrap();
+        before.structure.research_redirect = Some(ResearchRedirectProof {
+            source: before.origin.clone(), label, hrefs,
+            hops: [("https://example.org/guide/images.html".into(),
+                ["https://example.org/guide/images.html".into(), after.origin.clone()].into_iter().collect())].into_iter().collect(),
+            canonical: after.origin.clone(),
+            created: std::time::Instant::now(),
+        });
+        let click = BrowserAction::Click { node_id: "alias".into(), element_label: "Images".into(), is_submit: false };
+        assert_eq!(research_link_dispatch_target(GOAL, &before, &click).as_deref(),
+            Some("https://example.org/guide/images.html"));
+        assert!(ResearchLinkReceipt::confirm(GOAL, &before, &after, &click).is_some());
+        let hops = research_link_navigation_hops(GOAL, &before, "https://example.org/guide/images.html").unwrap();
+        assert_eq!(hops.len(), 2);
+        assert!(hops.contains(&after.origin));
+        assert!(!hops.contains("https://example.org/guide/other/"));
+        let mut wrong = after.clone();
+        wrong.origin = "https://example.org/guide/images.html".into();
+        assert!(ResearchLinkReceipt::confirm(GOAL, &before, &wrong, &click).is_none());
+        let roundtrip: DomSnapshot = serde_json::from_str(&serde_json::to_string(&before).unwrap()).unwrap();
+        assert!(roundtrip.structure.research_redirect.is_none());
+        assert!(research_link_candidate(GOAL, &roundtrip).is_none());
+        let mut expired = before.clone();
+        expired.structure.research_redirect.as_mut().unwrap().created -= std::time::Duration::from_secs(91);
+        assert!(research_link_candidate(GOAL, &expired).is_none());
+        before.interactive_nodes[1].href = Some("https://example.org/guide/different.html".into());
+        assert!(research_link_candidate(GOAL, &before).is_none());
+    }
+
+    #[test]
+    fn redirect_preflight_rejects_nonpublic_addresses_and_unsafe_hops() {
+        for ip in ["127.0.0.1","10.0.0.1","169.254.169.254","192.168.1.1","100.64.0.1","198.18.0.1","203.0.113.1"] {
+            assert!(!public_research_ipv4(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(public_research_ipv4("8.8.8.8".parse().unwrap()));
+        let source = entry();
+        let url = Url::parse(&source.origin).unwrap();
+        let allowed = vec!["example.org".to_string()];
+        for raw in ["https://other.example.org/guide/images/","http://example.org/guide/images/","https://example.org/guide/login","https://example.org/guide/images/?x=1","https://example.org/other/"] {
+            assert!(!permitted_research_redirect(&url,&source.origin,&Url::parse(raw).unwrap(),&allowed), "{raw}");
+        }
+    }
+
     #[test]
     fn named_link_receipt_rejects_query_fragment_and_host_drift() {
         let before = entry();
