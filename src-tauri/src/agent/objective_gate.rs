@@ -441,6 +441,21 @@ impl ReplacementPlanner {
         ledger: &ObjectiveLedger,
         routes: &super::semantic_core::RouteLedger,
     ) -> Option<BrowserAction> {
+        self.next_for_stage_where(goal, objective, page, ledger, routes, |_| true)
+    }
+
+    /// Reject stale, failed or forbidden alternatives before consuming the
+    /// bounded recovery budget. A rejected first choice must never hide
+    /// another candidate in the same live observation.
+    pub fn next_for_stage_where(
+        &mut self,
+        goal: &str,
+        objective: &str,
+        page: &DomSnapshot,
+        ledger: &ObjectiveLedger,
+        routes: &super::semantic_core::RouteLedger,
+        admissible: impl Fn(&BrowserAction) -> bool,
+    ) -> Option<BrowserAction> {
         if !super::deliberation::read_only(goal)
             || ledger.active()
             || super::prerequisites::route_values(goal).is_some()
@@ -546,7 +561,7 @@ impl ReplacementPlanner {
             if self.attempted.len() >= 40 {
                 break;
             }
-            if self.attempted.insert((page.origin.clone(), key)) {
+            if admissible(&action) && self.attempted.insert((page.origin.clone(), key)) {
                 return Some(action);
             }
         }
@@ -1004,6 +1019,26 @@ mod tests {
         )
         .is_err());
     }
+    #[test]
+    fn recovery_skips_denied_top_choice_without_consuming_its_attempt() {
+        let mut p = page();
+        p.interactive_nodes = vec![
+            node("first", "Installation", Some("https://example.org/installation")),
+            node("second", "Compatibility", Some("https://example.org/compatibility")),
+        ];
+        let goal = "Research installation and compatibility details";
+        let l = ObjectiveLedger::new(goal);
+        let mut planner = ReplacementPlanner::default();
+        let mut routes = super::super::semantic_core::RouteLedger::default();
+        routes.observe(0, &p.origin);
+        assert!(matches!(planner.next_for_stage_where(goal,"Read compatibility",&p,&l,&routes,
+            |a| !matches!(a,BrowserAction::Navigate{url} if url.ends_with("/compatibility"))),
+            Some(BrowserAction::Navigate{url}) if url.ends_with("/installation")));
+        assert!(matches!(planner.next_for_stage_where(goal,"Read compatibility",&p,&l,&routes, |_| true),
+            Some(BrowserAction::Navigate{url}) if url.ends_with("/compatibility")));
+        assert!(planner.next_for_stage_where(goal,"Read compatibility",&p,&l,&routes, |_| true).is_none());
+    }
+
     #[test]
     fn recovery_prefers_current_objective_and_keeps_attempts_stage_scoped() {
         let mut p = page();

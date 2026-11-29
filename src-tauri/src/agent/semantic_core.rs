@@ -161,6 +161,16 @@ fn state(page:&DomSnapshot,stage:usize)->u64{
 pub struct Attempt { state:u64, kind:&'static str, target:String, key:Option<String> }
 impl Attempt{
     fn from(action:&BrowserAction,page:&DomSnapshot,stage:usize)->Option<Self>{
+        // Record failed scroll direction at the exact observed viewport.
+        // Varying the requested pixel count cannot evade recovery memory;
+        // moving to a new offset or genuinely changing page state can.
+        if let BrowserAction::Scroll{delta_y}=action {
+            let mut digest=std::collections::hash_map::DefaultHasher::new();
+            state(page,stage).hash(&mut digest);
+            page.structure.scroll_y.hash(&mut digest);
+            return Some(Self{state:digest.finish(),kind:"scroll",target:String::new(),
+                key:Some(delta_y.signum().to_string())});
+        }
         let (kind,id,key)=match action{
             BrowserAction::Click{node_id,..}=>("click",node_id,None),
             BrowserAction::PressKey{node_id,key}=>("press_key",node_id,Some(key.clone())),
@@ -379,6 +389,23 @@ mod tests{
   assert!(budget.permits(goal,&format!("{root}decorative/"),&BrowserAction::Scroll{delta_y:400}));
   assert!(budget.permits(goal,&format!("{root}decorative/"),&BrowserAction::Complete{summary:"Require evidence".into()}));
   assert!(budget.permits("Explore unrelated public docs",root,&third));
+ }
+ #[test]fn failed_scroll_direction_is_remembered_at_the_same_viewport(){
+  let mut p=page(vec![]);
+  p.structure.scroll_y=Some(100);
+  let mut core=RunCore::default();
+  let first=BrowserAction::Scroll{delta_y:650};
+  let another=BrowserAction::Scroll{delta_y:350};
+  let reverse=BrowserAction::Scroll{delta_y:-350};
+  let attempt=core.prepare(&first,&p,0);
+  core.record(attempt,false);
+  assert!(core.failed_before(&another,&p,0));
+  assert!(!core.failed_before(&reverse,&p,0));
+  assert!(!core.failed_before(&another,&p,1));
+  p.structure.scroll_y=Some(450);
+  assert!(!core.failed_before(&another,&p,0));
+  p.structure.scroll_y=Some(100);
+  assert!(core.failed_before(&first,&p,0));
  }
  #[test]fn route_ledger_bounds_revisits_and_failed_transitions_without_blocking_new_pages(){
   let mut ledger=RouteLedger::default();

@@ -222,6 +222,32 @@ fn prerequisite_candidate_allowed(
     crate::agent::objective_gate::check(goal, initial_origin, snapshot, objectives, action).is_ok()
 }
 
+/// Use the same native constraints before selecting any recovery proposal.
+fn recovery_candidate_allowed(
+    goal: &str,
+    initial_origin: &str,
+    snapshot: &DomSnapshot,
+    objectives: &crate::agent::semantic_core::ObjectiveLedger,
+    routes: &crate::agent::semantic_core::RouteLedger,
+    run_core: &crate::agent::semantic_core::RunCore,
+    specialist: Specialist,
+    stage: usize,
+    seen: &HashSet<String>,
+    action: &BrowserAction,
+) -> bool {
+    if matches!(action, BrowserAction::Complete{..} | BrowserAction::Download{..}
+        | BrowserAction::Click{is_submit:true,..} | BrowserAction::TypeText{is_sensitive:true,..}
+        | BrowserAction::SetChecked{..}) { return false; }
+    let mut bound = action.clone();
+    bind_action_to_live_dom(&mut bound, snapshot, true).is_ok()
+        && !matches!(&bound, BrowserAction::Click{is_submit:true,..} | BrowserAction::TypeText{is_sensitive:true,..})
+        && specialist.allows_on_page(&bound, snapshot)
+        && !crate::agent::action_intelligence::irrelevant_control(goal, snapshot, &bound)
+        && prerequisite_candidate_allowed(goal, initial_origin, snapshot, objectives, routes, &bound)
+        && !run_core.failed_before(&bound, snapshot, stage)
+        && !seen.contains(&action_state_signature(stage, &bound, snapshot))
+}
+
 /// Preflight the exact read-only affordances before the provider assigns aliases.
 /// A probe is never dispatched; generated text and all effects are still
 /// independently checked by the normal binder, specialist and policy.
@@ -4892,12 +4918,14 @@ async fn run_browser_loop(
                         && (run_core.stalled() || last_action_failed)
                     {
                         replacement
-                            .next_for_stage(
+                            .next_for_stage_where(
                                 &goal,
                                 &semantic_focus,
                                 &snapshot,
                                 &objectives,
                                 &route_ledger,
+                                |a| recovery_candidate_allowed(&goal, &initial_origin, &snapshot, &objectives,
+                                    &route_ledger, &run_core, orchestrator.specialist(), orchestrator.current, &seen_signatures, a),
                             )
                             .map(|a| (a, "ranked_recovery"))
                     } else {
@@ -5881,12 +5909,14 @@ async fn run_browser_loop(
                                 // After a rejected review, retry only a
                                 // distinct control in freshly observed DOM.
                                 // Never manufacture source evidence.
-                                replacement.next_for_stage(
+                                replacement.next_for_stage_where(
                                     &goal,
                                     &semantic_focus,
                                     &snapshot,
                                     &objectives,
                                     &route_ledger,
+                                    |a| recovery_candidate_allowed(&goal, &initial_origin, &snapshot, &objectives,
+                                        &route_ledger, &run_core, orchestrator.specialist(), orchestrator.current, &seen_signatures, a),
                                 )
                             })
                             .filter(|candidate| {
@@ -6228,12 +6258,14 @@ async fn run_browser_loop(
                     && (model_route.contains("supervisor_recovery")
                         || run_core.failed_before(&action, &snapshot, orchestrator.current))))
         {
-            if let Some(mut candidate) = replacement.next_for_stage(
+            if let Some(mut candidate) = replacement.next_for_stage_where(
                 &goal,
                 &semantic_focus,
                 &snapshot,
                 &objectives,
                 &route_ledger,
+                |a| recovery_candidate_allowed(&goal, &initial_origin, &snapshot, &objectives,
+                    &route_ledger, &run_core, orchestrator.specialist(), orchestrator.current, &seen_signatures, a),
             ) {
                 if orchestrator.specialist().allows_on_page(&candidate,&snapshot)&&
                     !crate::agent::action_intelligence::irrelevant_control(&goal,&snapshot,&candidate)&&
@@ -6373,12 +6405,14 @@ async fn run_browser_loop(
             // browser action may help; never replay a submission or infer
             // verification from an unchanged page.
             let candidate = replacement
-                .next_for_stage(
+                .next_for_stage_where(
                     &goal,
                     &semantic_focus,
                     &snapshot,
                     &objectives,
                     &route_ledger,
+                    |a| recovery_candidate_allowed(&goal, &initial_origin, &snapshot, &objectives,
+                        &route_ledger, &run_core, orchestrator.specialist(), orchestrator.current, &seen_signatures, a),
                 )
                 .filter(|a| {
                     !matches!(
@@ -6456,12 +6490,14 @@ async fn run_browser_loop(
             let original_signature =
                 action_state_signature(orchestrator.current, &action, &snapshot);
             if let Some(alternative) = replacement
-                .next_for_stage(
+                .next_for_stage_where(
                     &goal,
                     &semantic_focus,
                     &snapshot,
                     &objectives,
                     &route_ledger,
+                    |a| recovery_candidate_allowed(&goal, &initial_origin, &snapshot, &objectives,
+                        &route_ledger, &run_core, orchestrator.specialist(), orchestrator.current, &seen_signatures, a),
                 )
                 .filter(|candidate| {
                     !matches!(
