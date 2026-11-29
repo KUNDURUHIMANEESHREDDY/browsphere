@@ -46,7 +46,8 @@ foreach($model in @($tags.models)){
         $sha=[System.Security.Cryptography.SHA256]::Create()
         try {$short=([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($name))).Replace('-','').ToLowerInvariant()).Substring(0,12)}
         finally {$sha.Dispose()}
-        $runReport=Join-Path $root "logs\lucia-model-$short.json"
+        $trialId=[guid]::NewGuid().ToString('N')
+        $runReport=Join-Path $root "logs\lucia-model-$short-$trialId.json"
         $runner=Join-Path $PSScriptRoot 'run-lucia-unfamiliar-reliability.ps1'
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $runner -Scenario $Scenario -Repetitions $Repetitions -ActionModel $name -SupervisorModel $SupervisorModel -ExecutablePath $ExecutablePath -ReportPath $runReport
         $trialExit=$LASTEXITCODE
@@ -82,4 +83,8 @@ $summary=[ordered]@{
 New-Item -ItemType Directory -Force (Split-Path -Parent $ReportPath)|Out-Null
 $summary|ConvertTo-Json -Depth 7|Set-Content -Encoding UTF8 $ReportPath
 Write-Output "MODEL_MATRIX_REPORT $ReportPath"
-if($summary.passed_models -ne $eligible){exit 1}
+# A matrix with zero eligible models, incomplete metadata, or blocked trials
+# must not be reported as successful. This is not the full autonomy gate.
+$unresolved=@($records | Where-Object { $_.status -notin @('passed','unsupported_text_completion') }).Count
+if($eligible -lt 1 -or $summary.passed_models -ne $eligible -or $unresolved -gt 0){exit 1}
+Write-Output 'MODEL_MATRIX_COMPONENT_PASSED_COMPLEX_GATE_UNVERIFIED'

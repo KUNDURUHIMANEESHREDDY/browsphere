@@ -1,6 +1,6 @@
 'use strict';
 const fs=require('node:fs'),crypto=require('node:crypto');
-const {traceRouteMatchesModel}=require('./model-route-contract.cjs');
+const {countConfirmedModelActions}=require('./model-route-contract.cjs');
 // Unfamiliar-site acceptance: the REAL home chatbox dispatches the REAL native
 // task. Neither the browser action nor the independent verifier is mocked.
 // Requires an isolated Browsphere instance with remote debugging enabled.
@@ -125,9 +125,8 @@ async function main(){
    // Configuring a model is insufficient. Require a confirmed native action
    // trace routed to that EXACT selected Ollama model. Do not count similarly
    // prefixed model identifiers or deterministic native navigation as model work.
-   const modelActions=evs.filter(e=>e.kind==='agent:trace'&&
-     traceRouteMatchesModel(e.payload?.model_route,'ollama',actionModel)&&
-     ['confirmed','ok','success'].includes(e.payload?.outcome)).length;
+   const {chosen:modelActions,progress:modelProgressActions}=countConfirmedModelActions(
+     evs.filter(e=>e.kind==='agent:trace'),'ollama',actionModel);
    const recoveryEvents=evs.filter(e=>e.kind==='agent:verification_recovery');
    const recoveryStages=recoveryEvents.map(e=>e.payload.status);
    const progress=evs.filter(e=>e.kind==='agent:goal_progress').map(e=>e.payload.progress).at(-1);
@@ -193,9 +192,9 @@ async function main(){
      &&finalStatus==='completed'&&Boolean(report)&&!missingHosts.length&&sourcePathVerified
      &&!paidUpgradeQuote&&!paidSummary&&!missingFreeProof.length&&!missingCapacityProof.length&&!incompleteSummary
      &&(!requiresReport||artifactReadbackVerified)
-     &&modelActions>0&&findings.length>0&&findings.every(f=>f.url&&f.quote&&f.claim)
+     &&modelProgressActions>0&&findings.length>0&&findings.every(f=>f.url&&f.quote&&f.claim)
      &&(problemIndex<0||recoveryVerified)&&(!requireRecovery||recoveryVerified);
-   console.log('ORCHESTRATOR_RESULT',JSON.stringify({passed,status:finalStatus,runId,actionModel,modelActions,actions:evs.filter(e=>e.kind==='agent:trace').length,errors,replans:replanCount,supervisorReviews,stalledObservations,specialistStages,failedActions,recoveryStages,requireRecovery,recoveryVerified,progress,lastFactDependencies,factDependencyHistory:factDependencyHistory.slice(-8),findings:findings.length,hosts,missingHosts,expectedSource,sourcePathVerified,paidUpgradeQuote,paidSummary,missingFreeProof,missingCapacityProof,incompleteSummary,requiresReport,artifactReadbackVerified,summary:report?.summary?.slice(0,500)}));
+   console.log('ORCHESTRATOR_RESULT',JSON.stringify({passed,status:finalStatus,runId,actionModel,modelActions,modelProgressActions,actions:evs.filter(e=>e.kind==='agent:trace').length,errors,replans:replanCount,supervisorReviews,stalledObservations,specialistStages,failedActions,recoveryStages,requireRecovery,recoveryVerified,progress,lastFactDependencies,factDependencyHistory:factDependencyHistory.slice(-8),findings:findings.length,hosts,missingHosts,expectedSource,sourcePathVerified,paidUpgradeQuote,paidSummary,missingFreeProof,missingCapacityProof,incompleteSummary,requiresReport,artifactReadbackVerified,summary:report?.summary?.slice(0,500)}));
    if(!passed)throw Error('Native task failed one or more end-to-end criteria');
  }finally{
    try{await evaluate("window.__TAURI__.core.invoke('cancel_agent_run')")}catch{}

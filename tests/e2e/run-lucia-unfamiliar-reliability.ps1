@@ -4,7 +4,8 @@
 param(
   [ValidateSet('all','webdev','w3c')][string]$Scenario='all',
   [ValidateRange(1,10)][int]$Repetitions=3,
-  [int]$BaseCdpPort=9740,
+  # Allocate a separate loopback port by default.
+  [ValidateRange(0,65000)][int]$BaseCdpPort=0,
   [string]$ActionModel='qwen3.5:0.8b',
   [string]$SupervisorModel='lfm3:1.7b',
   [switch]$RequireRecovery,
@@ -29,6 +30,7 @@ $cases=@(
   @{name='w3c';hosts='w3.org';url='https://www.w3.org/WAI/tutorials/images/';goal='Visit https://www.w3.org/WAI/tutorials/images/ and report one specific accessibility recommendation for informative images, citing the observed official W3C source.'}
 )
 if($Scenario -ne 'all'){$cases=@($cases | Where-Object {$_.name -eq $Scenario})}
+New-Item -ItemType Directory -Force (Join-Path $root 'logs') | Out-Null
 $records=[System.Collections.Generic.List[object]]::new()
 $counter=0
 foreach($case in $cases){
@@ -51,19 +53,30 @@ foreach($case in $cases){
     }
     if($availableMiB -lt $requiredLaunchMiB){
       $message="Insufficient browser + model headroom: $availableMiB MiB free before launch, $requiredLaunchMiB MiB needed for 2048 MiB native minimum plus browser startup"
-      $records.Add([ordered]@{case=$case.name;run=$run;passed=$false;exit_code=2;seconds=0;final_status='resource_blocked';actions=0;model_actions=0;qwen_actions=0;findings=0;errors=@($message);log=''})
+      $records.Add([ordered]@{case=$case.name;run=$run;passed=$false;run_started=$false;exit_code=2;seconds=0;final_status='resource_blocked';actions=0;model_actions=0;model_progress_actions=0;qwen_actions=0;findings=0;errors=@($message);log=''})
       Write-Output ("$($case.name) #$run SKIPPED: $message")
       continue
     }
     $counter++
-    $port=$BaseCdpPort+$counter
-    $profile=Join-Path $env:TEMP ('browsphere-unfamiliar-'+[guid]::NewGuid().ToString('N'))
-    $logFile=Join-Path $root ("logs\unfamiliar-$($case.name)-$run.log")
+    if($BaseCdpPort -gt 0){
+      $port=$BaseCdpPort+$counter
+    }else{
+      $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+      try{$listener.Start();$port=$listener.LocalEndpoint.Port}
+      finally{$listener.Stop()}
+    }
+    $trialId=[guid]::NewGuid().ToString('N')
+    $profile=Join-Path $env:TEMP ('browsphere-unfamiliar-'+$trialId)
+    $logFile=Join-Path $root ("logs\unfamiliar-$($case.name)-$run-$trialId.log")
+    Set-Content -LiteralPath $logFile -Value '' -Encoding UTF8
     New-Item -ItemType Directory -Force (Join-Path $profile 'Roaming'),(Join-Path $profile 'Local'),(Join-Path $profile 'WebView2') | Out-Null
     $started=Get-Date
     $app=$null
     $exitCode=-1
     $resourceBlockReason=$null
+    $envNames=@('APPDATA','LOCALAPPDATA','WEBVIEW2_USER_DATA_FOLDER','WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','LUCIA_CDP_PORT','LUCIA_TEST_GOAL','LUCIA_EXPECTED_HOSTS','LUCIA_EXPECTED_SOURCE_URL','LUCIA_TEST_ACTION_MODEL','LUCIA_TEST_SUPERVISOR_MODEL','LUCIA_REQUIRE_RECOVERY')
+    $savedEnv=@{}
+    foreach($name in $envNames){$savedEnv[$name]=[Environment]::GetEnvironmentVariable($name,'Process')}
     try{
       $env:APPDATA=Join-Path $profile 'Roaming'
       $env:LOCALAPPDATA=Join-Path $profile 'Local'
@@ -112,8 +125,8 @@ foreach($case in $cases){
       Add-Content -Path $logFile -Value ("RUNNER_ERROR: "+$_.Exception.Message)
     } finally {
       if($app){Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue}
-      foreach($name in 'APPDATA','LOCALAPPDATA','WEBVIEW2_USER_DATA_FOLDER','WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','LUCIA_CDP_PORT','LUCIA_TEST_GOAL','LUCIA_EXPECTED_HOSTS','LUCIA_EXPECTED_SOURCE_URL','LUCIA_TEST_ACTION_MODEL','LUCIA_TEST_SUPERVISOR_MODEL','LUCIA_REQUIRE_RECOVERY'){
-        Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+      foreach($name in $envNames){
+        [Environment]::SetEnvironmentVariable($name,$savedEnv[$name],'Process')
       }
       # The disposable profile is never re-used; cleanup is best-effort.
       Remove-Item -LiteralPath $profile -Force -Recurse -ErrorAction SilentlyContinue
@@ -122,13 +135,18 @@ foreach($case in $cases){
     $resultLine=@($raw -split "\r?\n" | Where-Object {$_ -match '^ORCHESTRATOR_RESULT '}) | Select-Object -Last 1
     $result=$null
     if($resultLine){try{$result=($resultLine -replace '^ORCHESTRATOR_RESULT ','') | ConvertFrom-Json}catch{}}
-    $passed=(!$resourceBlockReason) -and $exitCode -eq 0 -and $null -ne $result -and $result.passed -eq $true -and $result.status -eq 'completed'
+    $runStarted=([bool]($result -and $result.runId)) -or ($raw -match '(?m)^LIVE_ACTION ')
+    $admissionFailed=(!$runStarted) -and ($raw -match 'Native task admission rejected')
+    $uiLaunchFailed=(!$runStarted) -and ($raw -match 'No native task ID')
+    $measurable=([bool]($result -and $result.runId -and $result.status))
+    $passed=$measurable -and (!$resourceBlockReason) -and $exitCode -eq 0 -and $result.passed -eq $true -and $result.status -eq 'completed' -and [int]$result.modelProgressActions -gt 0
     $record=[ordered]@{
-      case=$case.name; run=$run; passed=$passed; exit_code=if($resourceBlockReason){2}else{$exitCode}
+      case=$case.name; run=$run; passed=$passed; run_started=[bool]$runStarted; exit_code=if($resourceBlockReason){2}else{$exitCode}
       seconds=[math]::Round(((Get-Date)-$started).TotalSeconds,1)
-      final_status=if($resourceBlockReason){'resource_blocked'}elseif($result){$result.status}else{'no verified result'}
+      final_status=if($resourceBlockReason){'resource_blocked'}elseif($admissionFailed){'admission_failed'}elseif($uiLaunchFailed){'ui_launch_failed'}elseif(!$measurable){'harness_failed'}else{$result.status}
       actions=if($resourceBlockReason){0}elseif($result){$result.actions}else{0}
       model_actions=if($resourceBlockReason){0}elseif($result){$result.modelActions}else{0}
+      model_progress_actions=if($resourceBlockReason){0}elseif($result){[int]$result.modelProgressActions}else{0}
       qwen_actions=if($ActionModel -match '^qwen' -and $result){$result.modelActions}else{0}
       findings=if($resourceBlockReason){0}elseif($result){$result.findings}else{0}
       errors=if($resourceBlockReason){@($resourceBlockReason)}elseif($result){@($result.errors)}else{@('No machine-readable verified completion')}
@@ -140,7 +158,10 @@ foreach($case in $cases){
 }
 $passedCount=@($records | Where-Object {$_.passed}).Count
 $resourceBlocked=@($records | Where-Object {$_.final_status -eq 'resource_blocked'}).Count
-$executed=$records.Count-$resourceBlocked
+$admissionFailedCount=@($records | Where-Object {$_.final_status -eq 'admission_failed'}).Count
+$uiLaunchFailedCount=@($records | Where-Object {$_.final_status -eq 'ui_launch_failed'}).Count
+$harnessFailedCount=@($records | Where-Object {$_.final_status -eq 'harness_failed'}).Count
+$executed=@($records | Where-Object {$_.run_started -and $_.final_status -notin @('resource_blocked','admission_failed','ui_launch_failed','harness_failed')}).Count
 $failed=$executed-$passedCount
 $report=[ordered]@{
   generated_utc=(Get-Date).ToUniversalTime().ToString('o')
@@ -149,8 +170,10 @@ $report=[ordered]@{
   action_model=$ActionModel;supervisor_model=$SupervisorModel
   total=$records.Count;executed=$executed;resource_blocked=$resourceBlocked
   passed=$passedCount;failed=$failed
-  all_passed=($passedCount -eq $records.Count -and $resourceBlocked -eq 0)
-  qualification='Resource-blocked attempts never reached task execution; they do not count as passed or failed model-driven trials. A real pass needs independent source evidence and final task verification.'
+  admission_failed=$admissionFailedCount;ui_launch_failed=$uiLaunchFailedCount;harness_failed=$harnessFailedCount
+  executable_sha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $ExecutablePath).Hash.ToLowerInvariant()
+  all_passed=($records.Count -gt 0 -and $passedCount -eq $records.Count)
+  qualification='Only admitted trials with a machine-readable terminal outcome are measured model runs. Resource, admission, UI and harness failures are separate non-passes. A pass requires independent evidence and confirmed selected-model progress.'
   runs=@($records)
 }
 New-Item -ItemType Directory -Force (Split-Path -Parent $ReportPath)|Out-Null

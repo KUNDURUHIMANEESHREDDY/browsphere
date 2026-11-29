@@ -67,6 +67,13 @@ jobs:
           node --check tests/e2e/lucia-wikipedia-article.cjs
           node --check tests/e2e/lucia-play-any-song-entry.cjs
           Get-ChildItem tests -Filter *.test.cjs | ForEach-Object { node --test $_.FullName; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+          node --test tests/e2e/model-route-contract.test.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Model action evidence contract failed' }
+          foreach ($path in @('tests/e2e/run-lucia-unfamiliar-reliability.ps1','tests/e2e/run-lucia-installed-model-matrix.ps1')) {
+            $tokens=$null; $errors=$null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path),[ref]$tokens,[ref]$errors) | Out-Null
+            if (@($errors).Count -gt 0) { throw "Invalid acceptance runner: $path" }
+          }
           ./tests/e2e/process-tree-metrics.test.ps1
 
       - name: Run Rust safety and regression tests
@@ -78,6 +85,16 @@ jobs:
         with:
           projectPath: src-tauri
           args: --bundles nsis
+
+      - name: Verify native capability registry and bundled bridge on real websites
+        shell: pwsh
+        timeout-minutes: 8
+        env:
+          BROWSER_CAPABILITY_TEST: '1'
+          BROWSER_COMPAT_UNFAMILIAR: '1'
+        run: |
+          ./tests/e2e/run-lucia-cross-site-live.ps1 -OnlyCompatibility -ExecutablePath (Join-Path (Get-Location) 'target/release/browsphere-core.exe') -CdpPort 9289
+          if ($LASTEXITCODE -ne 0) { throw 'Native capability integration or real-site compatibility failed' }
 
       - name: Verify native realtime visual-frame stream + BRPR on isolated WebView2
         shell: pwsh

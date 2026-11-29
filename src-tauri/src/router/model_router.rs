@@ -1791,7 +1791,7 @@ User text: <text>{}</text>"#,
         {
             if let Ok(lease) = super::inference_scheduler::acquire().await {
                 let hint = compact_decision_adapter::suggest(
-                    &self.client, &self.config.ollama_url, &action_schema, &observed_prompt
+                    &self.config.ollama_url, &action_schema, &observed_prompt
                 ).await;
                 drop(lease);
                 if let Some(hint) = hint {

@@ -4785,6 +4785,20 @@ async fn run_browser_loop(
             }));
         }
         let action_for_summary = action.clone();
+        // The audit must distinguish a dispatched action, a loaded URL, and
+        // independently observed objective progress. Preserve the internal
+        // execution outcome; only classify the public trace more strictly.
+        let audit_outcome = if matches!(&action,
+            BrowserAction::Navigate{..}|BrowserAction::Click{..}|
+            BrowserAction::TypeText{..}|BrowserAction::PressKey{..}|
+            BrowserAction::SelectOption{..}|BrowserAction::SetChecked{..}) {
+            if progress == "executed" &&
+                (outcome.starts_with("OK:") || outcome.starts_with("APPROVED & OK:")) {
+                format!("POSTCONDITION CONFIRMED: {outcome}")
+            } else if progress != "executed" && outcome.starts_with("POSTCONDITION CONFIRMED") {
+                "UNVERIFIED OBJECTIVE EFFECT".to_string()
+            } else { outcome.clone() }
+        } else { outcome.clone() };
         let entry = TraceEntry {
             trace_id,
             run_id,
@@ -4796,7 +4810,7 @@ async fn run_browser_loop(
             decision,
             model_route: format!("{} / {}", orchestrator.specialist().label(), model_route),
             latency_ms: started.elapsed().as_millis() as u64,
-            outcome: outcome.clone(),
+            outcome: audit_outcome,
         };
 
         let _ = trace_tx.send(entry.sanitized()).await;
