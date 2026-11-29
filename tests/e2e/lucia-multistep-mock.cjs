@@ -272,9 +272,11 @@ async function main() {
       'On this local dictionary page, search for nebula and open the corresponding article. Then report its page title.',
       namedInitial,100
     );
-    assert.ok(named.actions.some(a=>a.type==='type_text'&&a.outcome==='ok'),
+    assert.ok(named.actions.some(a=>a.type==='type_text' &&
+      ['ok','confirmed'].includes(a.outcome)),
       'Named article query was not typed into the observed field');
-    assert.ok(named.actions.some(a=>a.type==='press_key'&&a.outcome==='ok'),
+    assert.ok(named.actions.some(a=>a.type==='press_key' &&
+      ['ok','confirmed'].includes(a.outcome)),
       'Named article search was not submitted through its observed Enter key');
     const namedAfter = await evaluate(snapshotExpression);
     assert.equal(new URL(namedAfter.origin).pathname,'/nebula.html',
