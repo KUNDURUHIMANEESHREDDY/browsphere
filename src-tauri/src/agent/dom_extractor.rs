@@ -53,6 +53,8 @@ pub struct PageStructure {
     pub priced_cards: u16,
     pub offer_blocks: u16,
     pub loading: bool,
+    /// Top-level viewport offset only; never input content.
+    pub scroll_y: Option<i64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DomSnapshot {
@@ -851,6 +853,7 @@ pub fn build_snapshot_script(request_id: Uuid, max_nodes: usize, max_text_chars:
       product_cards: Math.min(120,productCards),
       priced_cards: Math.min(120,pricedCards),
       offer_blocks: Math.min(120,offerBlocks),
+      scroll_y: Number.isFinite(window.scrollY) ? Math.round(window.scrollY) : null,
       loading: document.readyState==="loading" || root.getAttribute('aria-busy')==="true" ||
         scoped('[role="progressbar"],[aria-busy="true"]').some(el=>/load|progress/i.test((el.getAttribute('aria-label')||"")+" "+(el.innerText||"").slice(0,80)))
     }};

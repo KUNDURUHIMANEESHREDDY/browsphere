@@ -399,6 +399,28 @@ fn control_state_changed(before:&DomSnapshot,after:&DomSnapshot)->bool{
     summarize(before)!=summarize(after)
 }
 
+/// A re-render may replace a node ID. Only a unique, unchanged semantic
+/// identity can stand in for it, and never across documents.
+fn observed_control_pair<'a>(
+    before:&'a DomSnapshot,after:&'a DomSnapshot,node_id:&str,
+)->Option<(&'a super::dom_extractor::DomNodeSummary,&'a super::dom_extractor::DomNodeSummary)>{
+    if before.origin!=after.origin{return None;}
+    let mut old_ids=before.interactive_nodes.iter().filter(|n|n.node_id==node_id);
+    let old=old_ids.next()?;
+    if old_ids.next().is_some()||old.is_sensitive{return None;}
+    let same=|n:&super::dom_extractor::DomNodeSummary|
+        n.tag==old.tag && n.role==old.role && n.label==old.label
+        && n.href==old.href && !n.is_sensitive;
+    let mut ids=after.interactive_nodes.iter().filter(|n|n.node_id==node_id);
+    if let Some(new)=ids.next(){
+        return (ids.next().is_none()&&same(new)).then_some((old,new));
+    }
+    if before.interactive_nodes.iter().filter(|n|same(n)).count()!=1{return None;}
+    let mut candidates=after.interactive_nodes.iter().filter(|n|same(n));
+    let found=candidates.next()?;
+    candidates.next().is_none().then_some((old,found))
+}
+
 fn visible_topic_advanced(goal:&str,stage:&str,before:&DomSnapshot,after:&DomSnapshot)->bool{
     let score=|p:&DomSnapshot|{
         semantic_core::navigation_relevance(goal,stage,p)
@@ -424,7 +446,8 @@ pub fn effect_observed(
         semantic_core::navigation_relevance(goal,stage,page)
             +semantic_core::relevance(goal,&page.text_excerpt);
     if non_transactional(goal)
-        && topicality(before)>0 && topicality(after)==0
+        && topicality(after)==0
+        && (topicality(before)>0 || before.origin!=after.origin)
         && !matches!(action,BrowserAction::Complete{..}|BrowserAction::Download{..}){
         return false;
     }
@@ -447,16 +470,63 @@ pub fn effect_observed(
             after.origin!=before.origin||visible_topic_advanced(goal,stage,before,after)
                 || control_state_changed(before,after)
         }
-        BrowserAction::Click{..}|BrowserAction::PressKey{..}|
-        BrowserAction::TypeText{..}|BrowserAction::SelectOption{..}|
-        BrowserAction::SetChecked{..}|BrowserAction::Scroll{..}=>{
+        BrowserAction::TypeText{node_id,is_sensitive,text}=>{
+            if *is_sensitive||text.trim().is_empty(){return false;}
+            let Some((old,new))=observed_control_pair(before,after,node_id) else{return false;};
+            if !matches!(old.tag.as_str(),"input"|"textarea") &&
+                !matches!(old.role.as_str(),"textbox"|"searchbox"|"combobox"){return false;}
+            // Occupancy is evidence of a field-state change, not proof of the
+            // exact value. Never expose arbitrary or secret input contents.
+            old.search_state.as_deref()==Some("empty")
+                && new.search_state.as_deref()==Some("filled")
+        }
+        BrowserAction::SelectOption{node_id,option_label}=>{
+            let Some((old,new))=observed_control_pair(before,after,node_id) else{return false;};
+            let expected=format!("selected_option:{option_label}");
+            old.tag=="select" && new.search_state.as_deref()==Some(expected.as_str())
+                && old.search_state!=new.search_state
+        }
+        BrowserAction::SetChecked{node_id,checked,..}=>{
+            let Some((old,new))=observed_control_pair(before,after,node_id) else{return false;};
+            old.checked==Some(!*checked) && new.checked==Some(*checked)
+        }
+        BrowserAction::Scroll{delta_y}=>{
+            before.origin==after.origin && *delta_y!=0 &&
+                before.structure.scroll_y.zip(after.structure.scroll_y)
+                    .is_some_and(|(old,new)| if *delta_y>0 {new>old}else{new<old})
+        }
+        BrowserAction::Click{node_id,..}|BrowserAction::PressKey{node_id,..}=>{
             if unrelated_control(goal,&after.title){return false;}
-            let url_or_title=before.origin!=after.origin||before.title!=after.title;
-            let controls=control_state_changed(before,after);
-            let excerpt=before.text_excerpt!=after.text_excerpt;
-            // Acknowledged clicks with no observable effect do not reset the
-            // stall budget. A live, changing field or result list does.
-            url_or_title||controls||excerpt
+            let mut targets=before.interactive_nodes.iter().filter(|n|n.node_id==*node_id);
+            let Some(target)=targets.next()else{return false;};
+            if targets.next().is_some()||target.is_sensitive{return false;}
+            if before.origin!=after.origin {
+                if let Some(href)=target.href.as_deref(){
+                    // A link's observed destination must match. Do not count
+                    // an unrelated redirect as a successful clicked link.
+                    if super::evidence_verifier::check_navigation_result(href,after).is_err(){return false;}
+                }
+                if semantic_core::within_cited_source(goal,&before.origin){
+                    return semantic_core::within_cited_source(goal,&after.origin)
+                        && visible_topic_advanced(goal,stage,before,after);
+                }
+                return true;
+            }
+            let target_changed=observed_control_pair(before,after,node_id)
+                .is_some_and(|(old,new)|old.search_state!=new.search_state
+                    ||old.checked!=new.checked||old.options!=new.options);
+            let new_relevant_control=after.interactive_nodes.iter().any(|new|
+                !new.is_sensitive && !before.interactive_nodes.iter().any(|old|
+                    old.tag==new.tag && old.role==new.role
+                    && old.label==new.label && old.href==new.href)
+                && (semantic_core::relevance(goal,&new.label)>0
+                    || matches!(new.role.as_str(),"option"|"dialog"|"alertdialog")));
+            let dialog_closed=before.text_excerpt.starts_with("Active dialog:")
+                && !after.text_excerpt.starts_with("Active dialog:");
+            // Only a relevant new control, a target-state change, or a
+            // meaningful result transition qualifies; not a random repaint.
+            target_changed||new_relevant_control||dialog_closed
+                ||visible_topic_advanced(goal,stage,before,after)
         }
     }
 }
@@ -682,9 +752,14 @@ mod tests{
             text_excerpt:"SQL INSERT syntax and examples are documented here.".into(),
             ..p.clone()};
         assert!(effect_observed(GOAL,"Locate SQL INSERT",&p,&changed,&click));
-        let mut typed=p.clone();
+        let mut empty=p.clone();
+        empty.interactive_nodes[0].tag="input".into();
+        empty.interactive_nodes[0].role="searchbox".into();
+        empty.interactive_nodes[0].href=None;
+        empty.interactive_nodes[0].search_state=Some("empty".into());
+        let mut typed=empty.clone();
         typed.interactive_nodes[0].search_state=Some("filled".into());
-        assert!(effect_observed(GOAL,"Search SQL INSERT",&p,&typed,
+        assert!(effect_observed(GOAL,"Search SQL INSERT",&empty,&typed,
             &BrowserAction::TypeText{node_id:"sql".into(),text:"SQL INSERT".into(),is_sensitive:false}));
         let login=DomSnapshot{title:"Sign in to your account".into(),..p.clone()};
         assert!(!effect_observed(GOAL,"Locate SQL INSERT",&p,&login,&click));
@@ -694,4 +769,79 @@ mod tests{
         assert!(!effect_observed(GOAL,"Locate SQL INSERT",&p,&unrelated,&click),
             "Changing the URL to an unrelated page is not objective progress");
     }
+    #[test]
+    fn action_effect_is_bound_to_target_not_an_unrelated_repaint() {
+        let mut before=page(vec![node("search","Search SQL",None),node("filter","Filter",None)]);
+        before.interactive_nodes[0].tag="input".into();
+        before.interactive_nodes[0].role="searchbox".into();
+        before.interactive_nodes[0].search_state=Some("empty".into());
+        let type_action=BrowserAction::TypeText{
+            node_id:"search".into(),text:"SQL INSERT".into(),is_sensitive:false,
+        };
+        let mut repaint=before.clone();
+        repaint.text_excerpt="Updated promotions and navigation chrome".into();
+        repaint.interactive_nodes[1].search_state=Some("filled".into());
+        assert!(!effect_observed(GOAL,"Locate SQL INSERT",&before,&repaint,&type_action));
+        let mut typed=before.clone();
+        typed.interactive_nodes[0].search_state=Some("filled".into());
+        assert!(effect_observed(GOAL,"Locate SQL INSERT",&before,&typed,&type_action));
+        assert!(!effect_observed(GOAL,"Locate SQL INSERT",&typed,&typed,&type_action));
+        assert!(!effect_observed(GOAL,"Locate SQL INSERT",&before,&typed,
+            &BrowserAction::TypeText{node_id:"search".into(),
+                text:"secret".into(),is_sensitive:true}));
+
+        let click=BrowserAction::Click{
+            node_id:"search".into(),element_label:"Search SQL".into(),is_submit:false,
+        };
+        assert!(!effect_observed(GOAL,"Locate SQL INSERT",&before,&repaint,&click),
+            "Unrelated text and a different control must not prove the clicked control worked");
+    }
+
+    #[test]
+    fn dropdown_toggle_and_scroll_need_exact_native_readback() {
+        let mut before=page(vec![node("mode","Mode",None),node("enabled","Enabled",None)]);
+        before.interactive_nodes[0].tag="select".into();
+        before.interactive_nodes[0].search_state=Some("selected_option:Basic".into());
+        before.interactive_nodes[1].checked=Some(false);
+        let choose=BrowserAction::SelectOption{node_id:"mode".into(),option_label:"Advanced".into()};
+        let toggle=BrowserAction::SetChecked{node_id:"enabled".into(),
+            element_label:"Enabled".into(),checked:true};
+        let mut after=before.clone();
+        after.interactive_nodes[0].search_state=Some("selected_option:Advanced".into());
+        assert!(effect_observed("Set Advanced mode","Choose advanced",&before,&after,&choose));
+        assert!(!effect_observed("Set Advanced mode","Choose advanced",&before,&after,
+            &BrowserAction::SelectOption{node_id:"mode".into(),option_label:"Basic".into()}));
+        assert!(!effect_observed("Enable option","Enable option",&before,&after,&toggle));
+        after.interactive_nodes[1].checked=Some(true);
+        assert!(effect_observed("Enable option","Enable option",&before,&after,&toggle));
+        let scroll=BrowserAction::Scroll{delta_y:350};
+        assert!(!effect_observed(GOAL,"Locate SQL INSERT",&before,&after,&scroll));
+        let mut scrolled=before.clone();
+        scrolled.structure.scroll_y=Some(350);
+        let mut start=before.clone();
+        start.structure.scroll_y=Some(0);
+        assert!(effect_observed(GOAL,"Locate SQL INSERT",&start,&scrolled,&scroll));
+        assert!(!effect_observed(GOAL,"Locate SQL INSERT",&start,&start,&scroll));
+    }
+    #[test]
+    fn control_readback_rejects_reused_ids_ambiguous_rerenders_and_cross_documents(){
+        let mut before=page(vec![node("field","Search SQL",None)]);
+        before.interactive_nodes[0].tag="input".into();
+        before.interactive_nodes[0].role="searchbox".into();
+        before.interactive_nodes[0].search_state=Some("empty".into());
+        let action=BrowserAction::TypeText{node_id:"field".into(),text:"SQL INSERT".into(),is_sensitive:false};
+        let mut after=before.clone();
+        after.interactive_nodes[0].search_state=Some("filled".into());
+        after.interactive_nodes[0].label="Different field".into();
+        assert!(!effect_observed(GOAL,"Locate SQL INSERT",&before,&after,&action));
+        after.interactive_nodes[0].label="Search SQL".into();
+        after.interactive_nodes[0].node_id="new".into();
+        assert!(effect_observed(GOAL,"Locate SQL INSERT",&before,&after,&action));
+        after.interactive_nodes.push(after.interactive_nodes[0].clone());
+        assert!(!effect_observed(GOAL,"Locate SQL INSERT",&before,&after,&action));
+        after.interactive_nodes.pop();
+        after.origin="https://unfamiliar.docs.example/other".into();
+        assert!(!effect_observed(GOAL,"Locate SQL INSERT",&before,&after,&action));
+    }
+
 }
