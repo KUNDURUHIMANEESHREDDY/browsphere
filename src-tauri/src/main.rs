@@ -3232,13 +3232,15 @@ fn attach_webview_failure_diagnostics(view: &tauri::Webview, component: &'static
     use webview2_com::{ProcessFailedEventHandler, Microsoft::Web::WebView2::Win32::*};
     use std::cell::Cell;
     let chrome = component == "chrome";
+    let app = view.app_handle().clone();
+    let label = view.label().to_owned();
     let result = view.with_webview(move |native| {
         let Ok(core) = (unsafe { native.controller().CoreWebView2() }) else {
             diagnostics::record("errors", "webview_failure_hook_unavailable", serde_json::json!({"component": component}));
             return;
         };
         let attempted = Cell::new(false);
-        let handler = ProcessFailedEventHandler::create(Box::new(move |sender, args| {
+        let handler = ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
             let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
             let known = args.as_ref().is_some_and(|a| unsafe { a.ProcessFailedKind(&mut kind).is_ok() });
             diagnostics::record("crash", "webview_process_failed", serde_json::json!({
@@ -3247,8 +3249,26 @@ fn attach_webview_failure_diagnostics(view: &tauri::Webview, component: &'static
             // Retry the application chrome once after a renderer exit. Do not
             // automatically replay website requests or reload a failed browser process.
             if chrome && known && kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED && !attempted.replace(true) {
-                let recovered = sender.as_ref().is_some_and(|core| unsafe { core.Reload().is_ok() });
-                diagnostics::record("runtime", "webview_reload_requested", serde_json::json!({"component": component, "outcome": recovered}));
+                // Tauri may execute main-thread dispatch synchronously when
+                // called from this COM callback. Defer from a worker instead
+                // so WebView2 can finish handling the failed renderer.
+                let app = app.clone();
+                let label = label.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    let scheduled = app.get_webview(&label).is_some_and(|view| {
+                        view.with_webview(move |native| {
+                            let requested = unsafe { native.controller().CoreWebView2() }
+                                .is_ok_and(|core| unsafe { core.Reload().is_ok() });
+                            diagnostics::record("runtime", "webview_reload_requested",
+                                serde_json::json!({"component": component, "outcome": requested}));
+                        }).is_ok()
+                    });
+                    if !scheduled {
+                        diagnostics::record("runtime", "webview_reload_requested",
+                            serde_json::json!({"component": component, "outcome": false}));
+                    }
+                });
             }
             Ok(())
         }));

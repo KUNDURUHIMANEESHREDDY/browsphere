@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 
 import psutil
+from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
 EXE = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(os.environ["LOCALAPPDATA"]) / "Browsphere" / "browsphere-core.exe"
@@ -77,6 +78,8 @@ def run():
     crash_log = local / "BrowsphereAI" / "logs" / "crash.jsonl"
     runtime_log = local / "BrowsphereAI" / "logs" / "runtime.jsonl"
     proc = subprocess.Popen([str(EXE)], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    passed = False
+    print(f"Isolated crash test profile: {profile}", flush=True)
     try:
         def chrome_target():
             with urllib.request.urlopen(endpoint + "/json/list", timeout=1) as response:
@@ -121,8 +124,15 @@ def run():
             )
 
         wait_for(reload_confirmed, "confirmed chrome reload", 10)
-        wait_for(chrome_target, "recovered chrome CDP target", 15)
+        wait_for(chrome_target, "recovered chrome CDP target", 25)
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.connect_over_cdp(endpoint, timeout=10000)
+            page = next(p for c in browser.contexts for p in c.pages if "tauri.localhost" in p.url)
+            wait_for(lambda: page.evaluate(
+                "() => !!(window.aetherBridge?.isNative && document.querySelector('.tt-tab'))"),
+                "recovered interactive application chrome", 15)
         assert proc.poll() is None, f"Browsphere exited during renderer recovery: {proc.returncode}"
+        passed = True
         print("WEBVIEW2_RENDERER_RECOVERY=PASS", flush=True)
     finally:
         if proc.poll() is None:
@@ -132,7 +142,10 @@ def run():
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-        shutil.rmtree(profile, ignore_errors=True)
+        if passed:
+            shutil.rmtree(profile, ignore_errors=True)
+        else:
+            print(f"CRASH_DIAGNOSTICS_RETAINED={profile}", flush=True)
 
 
 if __name__ == "__main__":
