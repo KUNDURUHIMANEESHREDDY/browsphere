@@ -2764,8 +2764,19 @@ async fn run_browser_loop(
             Err(_)=>anyhow::bail!("Lucia's task planner timed out. Try a faster or more reliable model in Settings > AI & ML.")
         }
     };
+    let mut upstream_scheduler = super::upstream_scheduler::Session::new(!private_mode && !is_child);
     let mut orchestrator = Orchestrator::from_plan(model_plan);
     orchestrator.set_starting_origin(&initial_origin);
+    macro_rules! schedule_start {
+        ($graph:expr, $node:expr) => {{
+            let node = $node;
+            if upstream_scheduler.start(&mut $graph, node, &cancel).await? {
+                let _ = app.emit("agent:upstream_schedule", serde_json::json!({
+                    "run_id": run_id, "node": node, "backend": "langgraph", "revision": $graph.revision
+                }));
+            }
+        }};
+    }
     let kinds: Vec<_> = orchestrator
         .plan
         .stages
@@ -2783,7 +2794,7 @@ async fn run_browser_loop(
         (g, ids)
     } else {
         let mut g = WorkflowGraph::chain(&kinds)?;
-        g.start(0)?;
+        schedule_start!(g, 0);
         (g, (0..kinds.len()).collect::<Vec<_>>())
     };
     for (i, s) in orchestrator.plan.stages.iter().enumerate() {
@@ -3096,7 +3107,7 @@ async fn run_browser_loop(
         orchestrator.observe(&snapshot);
         if let Some(id) = recovery_observation.take() {
             graph.complete(id, GraphReceipt::NativeObservation)?;
-            graph.start(recovery_node.context("Missing recovery action node")?)?;
+            schedule_start!(graph, recovery_node.context("Missing recovery action node")?);
             publish_graph!(&graph);
         }
         // Explicitly authorized conditional lookups are inserted only upon
@@ -4269,7 +4280,7 @@ async fn run_browser_loop(
         if goal_recovery_pending && evidence_gain {
             if let Some(id) = recovery_node.take() {
                 graph.complete(id, GraphReceipt::ObservedProgress)?;
-                graph.start(stage_nodes[orchestrator.current])?;
+                schedule_start!(graph, stage_nodes[orchestrator.current]);
                 recovery_strategy = None;
                 goal_recovery_pending = false;
                 publish_graph!(&graph);
@@ -4503,9 +4514,32 @@ async fn run_browser_loop(
                     .map(|n| n.objective.clone())
                     .collect();
                 let stage_objective = orchestrator.stage().objective.clone();
-                let mut plan =
+                let control =
                     crate::agent::replan::RecoveryPlan::derive(&snapshot, &stage_objective, &tried);
-                if plan.is_none() {
+                let fallback: crate::agent::replan::RecoveryPlan = strategy.into();
+                let page_plan = (!tried.iter().any(|old| old.eq_ignore_ascii_case(fallback.objective())))
+                    .then_some(fallback);
+                let enabled = upstream_scheduler.enabled();
+                let page_kind = crate::agent::page_understanding::classify(&snapshot).kind;
+                let validated_page = page_plan.as_ref()
+                    .filter(|p| p.validate(&snapshot, &[], &tried).is_ok()).cloned();
+                let mut choices = vec!["model"];
+                if control.is_some() { choices.push("control"); }
+                if validated_page.is_some() { choices.push("page"); }
+                let selected_tactic = upstream_scheduler.tactic(graph.revision, page_kind, &choices, &cancel).await?;
+                if let Some(tactic) = selected_tactic.as_deref() {
+                    let _ = app.emit("agent:upstream_tactic", serde_json::json!({
+                        "run_id": run_id, "backend": "langgraph", "tactic": tactic, "revision": graph.revision
+                    }));
+                }
+                let mut plan = if enabled {
+                    match selected_tactic.as_deref() {
+                        Some("control") => control.clone(),
+                        Some("page") => validated_page.clone(),
+                        _ => None,
+                    }
+                } else { control.clone() };
+                if plan.is_none() && (!enabled || selected_tactic.as_deref() == Some("model")) {
                     let mut observed_urls = orchestrator
                         .evidence
                         .iter()
@@ -4523,17 +4557,31 @@ async fn run_browser_loop(
                             &observed_urls,&tried,&failed_choices,&outcomes)=>result.ok()
                     };
                 }
-                let plan = plan.or_else(|| {
-                    let fallback: crate::agent::replan::RecoveryPlan = strategy.into();
-                    (!tried
-                        .iter()
-                        .any(|old| old.eq_ignore_ascii_case(fallback.objective())))
-                    .then_some(fallback)
-                });
+                let plan = if enabled {
+                    if plan.is_none() && selected_tactic.as_deref() == Some("model") {
+                        choices.retain(|c| *c != "model");
+                        let retry = upstream_scheduler.tactic(graph.revision, page_kind, &choices, &cancel).await?;
+                        if let Some(tactic) = retry.as_deref() {
+                            let _ = app.emit("agent:upstream_tactic", serde_json::json!({
+                                "run_id": run_id, "backend": "langgraph", "tactic": tactic,
+                                "revision": graph.revision, "fallback": true
+                            }));
+                        }
+                        match retry.as_deref() {
+                            Some("control") => control,
+                            Some("page") => validated_page,
+                            _ => None,
+                        }
+                    } else { plan }
+                } else { plan.or(page_plan) };
                 if let Some(plan) = plan {
+                    let mut candidate = graph.clone();
                     if let Ok((observation, recovery)) =
-                        graph.replan_with(stage_nodes[orchestrator.current], &plan)
+                        candidate.prepare_replan_with(stage_nodes[orchestrator.current], &plan)
                     {
+                        schedule_start!(candidate, observation);
+                        candidate.validate()?;
+                        graph = candidate;
                         run_core.mark_replanned(&snapshot, orchestrator.current);
                         if goal_plateau {
                             goal_progress.record_replan();
@@ -6369,7 +6417,7 @@ async fn run_browser_loop(
                                 stage_nodes[orchestrator.current],
                                 vec![ids[1]],
                             )])?;
-                            graph.start(ids[0])?;
+                            schedule_start!(graph, ids[0]);
                             recovery_observation = Some(ids[0]);
                             recovery_node = Some(ids[1]);
                             publish_graph!(&graph);
@@ -7936,7 +7984,7 @@ async fn run_browser_loop(
         {
             if let Some(id) = recovery_node.take() {
                 graph.complete(id, GraphReceipt::ObservedProgress)?;
-                graph.start(stage_nodes[orchestrator.current])?;
+                schedule_start!(graph, stage_nodes[orchestrator.current]);
                 recovery_strategy = None;
                 publish_graph!(&graph);
             }
@@ -8175,9 +8223,13 @@ async fn run_browser_loop(
                 && !crate::agent::deliberation::error_page(&snapshot)
             {
                 let verifier = stage_nodes[orchestrator.current];
-                if let Ok(id) = graph.insert_verification_research(verifier) {
+                let mut candidate = graph.clone();
+                if let Ok(id) = candidate.prepare_verification_research(verifier) {
+                    schedule_start!(candidate, id);
+                    candidate.validate()?;
                     let rejected_sources = orchestrator.evidence.clone();
                     if orchestrator.reopen_research() {
+                        graph = candidate;
                         rejected_verification_sources = Some(rejected_sources);
                         checkpoint_proof = None;
                         stage_nodes[orchestrator.current] = id;
@@ -8274,7 +8326,7 @@ async fn run_browser_loop(
             }
             let all_complete = orchestrator.complete_stage(summary);
             if !all_complete {
-                graph.start(stage_nodes[orchestrator.current])?;
+                schedule_start!(graph, stage_nodes[orchestrator.current]);
                 if !private_mode
                     && !is_child
                     && orchestrator.specialist() == Specialist::Verification

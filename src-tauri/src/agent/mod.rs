@@ -35,6 +35,7 @@ pub mod mcp;
 pub mod mcp_sandbox;
 
 pub mod adaptive_graph;
+pub mod upstream_scheduler;
 pub mod browser_skills;
 pub mod catalog_research;
 pub mod checkpoint;
