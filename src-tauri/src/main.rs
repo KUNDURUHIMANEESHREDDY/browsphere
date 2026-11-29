@@ -3070,6 +3070,46 @@ fn read_lucia_diagnostics() -> Vec<serde_json::Value> {
     diagnostics::read_lucia_timeline(&resolve_data_dir())
 }
 
+fn e2e_webview2_browser_args_from(enabled: Option<&str>, port: Option<&str>) -> Option<String> {
+    if enabled != Some("1") {
+        return None;
+    }
+    let port = port?.parse::<u16>().ok()?;
+    if port < 1024 {
+        return None;
+    }
+    Some(format!(
+        "--remote-debugging-port={port} --remote-debugging-address=127.0.0.1 --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
+    ))
+}
+
+#[cfg(windows)]
+fn e2e_webview2_browser_args() -> Option<String> {
+    let enabled = std::env::var("BROWSPHERE_E2E_CDP").ok();
+    let port = std::env::var("LUCIA_CDP_PORT").ok();
+    e2e_webview2_browser_args_from(enabled.as_deref(), port.as_deref())
+}
+
+#[cfg(test)]
+mod e2e_webview2_config_tests {
+    use super::e2e_webview2_browser_args_from;
+
+    #[test]
+    fn cdp_arguments_require_explicit_test_mode_and_valid_nonprivileged_port() {
+        assert!(e2e_webview2_browser_args_from(None, Some("9289")).is_none());
+        assert!(e2e_webview2_browser_args_from(Some("0"), Some("9289")).is_none());
+        assert!(e2e_webview2_browser_args_from(Some("1"), None).is_none());
+        assert!(e2e_webview2_browser_args_from(Some("1"), Some("not-a-port")).is_none());
+        assert!(e2e_webview2_browser_args_from(Some("1"), Some("80")).is_none());
+
+        let args = e2e_webview2_browser_args_from(Some("1"), Some("9289")).unwrap();
+        assert!(args.contains("--remote-debugging-port=9289"));
+        assert!(args.contains("--remote-debugging-address=127.0.0.1"));
+        assert!(args.contains("msWebOOUI,msPdfOOUI,msSmartScreenProtection"));
+        assert!(!args.contains("--remote-allow-origins=*"));
+    }
+}
+
 fn main() {
     let data_dir = resolve_data_dir();
     diagnostics::init(&data_dir);
@@ -3296,7 +3336,26 @@ fn main() {
             stop_automation_job,
             start_agent_run
         ])
-        .build(tauri::generate_context!()).map(|app| {
+        .build({
+            let mut context = tauri::generate_context!();
+            #[cfg(windows)]
+            if let Some(args) = e2e_webview2_browser_args() {
+                if let Some(window) = context
+                    .config_mut()
+                    .app
+                    .windows
+                    .iter_mut()
+                    .find(|window| window.label == "main")
+                {
+                    // GitHub's Windows runner is elevated, so WebView2 can ignore
+                    // environment-provided browser flags. Inject the loopback CDP
+                    // switch into Tauri's WebView2 options only for explicit E2E
+                    // launches; normal Browsphere builds never expose a debug port.
+                    window.additional_browser_args = Some(args);
+                }
+            }
+            context
+        }).map(|app| {
             app.run(|handle, event| {
                 if let tauri::RunEvent::Exit = event {
                     if let Some(service) = handle.try_state::<std::sync::Mutex<Option<bundled_ai::BundledAi>>>() {

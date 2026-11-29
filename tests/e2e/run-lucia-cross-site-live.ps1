@@ -39,7 +39,11 @@ if ($env:LUCIA_TEST_APPROVED_EXA -eq "1") {
 $env:APPDATA = Join-Path $profile "Roaming"
 $env:LOCALAPPDATA = Join-Path $profile "Local"
 $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $profile "WebView2"
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$CdpPort --remote-allow-origins=*"
+# Keep the environment flag for ordinary non-elevated developer runs, but
+# also opt into Browsphere's programmatic Tauri/WebView2 CDP configuration.
+# Elevated WebView2 hosts may ignore environment-provided browser arguments.
+$env:BROWSPHERE_E2E_CDP = "1"
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$CdpPort"
 $env:LUCIA_CDP_PORT = "$CdpPort"
 $env:BROWSER_CDP_PORT = "$CdpPort"
 $app = $null
@@ -48,13 +52,16 @@ try {
     Write-Host "Isolated native instance: PID=$($app.Id) CDP=$CdpPort"
     $ready = $false
     for ($i=0; $i -lt 90; $i++) {
+        if ($app.HasExited) {
+            throw "Native app exited before WebView2 CDP became ready (exit code $($app.ExitCode))"
+        }
         try {
-            $pages = Invoke-RestMethod -Uri "http://127.0.0.1:$CdpPort/json" -TimeoutSec 2
+            $pages = Invoke-RestMethod -Uri "http://127.0.0.1:$CdpPort/json" -TimeoutSec 1
             if (@($pages | Where-Object { $_.url -like '*tauri.localhost*' }).Count -gt 0) { $ready=$true; break }
         } catch {}
-        Start-Sleep -Milliseconds 400
+        Start-Sleep -Milliseconds 300
     }
-    if (-not $ready) { throw "Native app did not expose an isolated WebView2 CDP target" }
+    if (-not $ready) { throw "Native app stayed running but did not expose an isolated WebView2 CDP target" }
     Set-Location $root
     $compatExit=0
     if (-not $OnlyWikipedia -and -not $OnlyPythonTutorial) {
@@ -78,6 +85,7 @@ try {
     Write-Host "CROSS_SITE_TESTS_PASSED"
 } finally {
     if ($app) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue }
+    Remove-Item Env:BROWSPHERE_E2E_CDP -ErrorAction SilentlyContinue
     Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
     Remove-Item Env:WEBVIEW2_USER_DATA_FOLDER -ErrorAction SilentlyContinue
     Remove-Item Env:LUCIA_ONLY_WIKIPEDIA -ErrorAction SilentlyContinue
