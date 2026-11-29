@@ -256,6 +256,14 @@ pub fn outside_requested_source_page(
     if parsed.scheme() != "https" || parsed.origin() != expected.origin() {
         return true;
     }
+    // The only sibling exception is a user-named, unique observed anchor
+    // independently bound by the native research receipt contract. Direct
+    // navigation guesses and unrelated same-origin links remain forbidden.
+    if matches!(action, BrowserAction::Click { is_submit: false, .. })
+        && super::evidence_verifier::research_link_dispatch_target(goal, page, action).is_some()
+    {
+        return false;
+    }
     let source_path = expected.path().trim_end_matches('/');
     let destination_path = parsed.path().trim_end_matches('/');
     destination_path != source_path

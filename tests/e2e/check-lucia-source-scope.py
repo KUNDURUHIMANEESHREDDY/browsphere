@@ -32,6 +32,12 @@ mod agent {
         pub struct DomNode { pub node_id:String, pub href:Option<String> }
         pub struct DomSnapshot { pub origin:String, pub interactive_nodes:Vec<DomNode> }
     }
+    // This smoke checks the general source guard with no authorized named
+    // link receipt. The production binder and its exception are tested by Cargo.
+    pub mod evidence_verifier {
+        use super::{dom_extractor::DomSnapshot, policy::BrowserAction};
+        pub fn research_link_dispatch_target(_goal:&str,_page:&DomSnapshot,_action:&BrowserAction)->Option<String>{None}
+    }
     pub mod policy {
         use url::Url;
         pub fn requested_navigation_url(_goal:&str)->Option<Url> { None }

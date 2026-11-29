@@ -615,6 +615,52 @@ pub fn research_link_request(goal: &str) -> Option<(Url, String)> {
     None
 }
 
+/// A document index can link to another document in the same directory.
+fn research_link_path_allowed(entry: &Url, dest: &Url) -> bool {
+    if dest.origin() != entry.origin() || dest == entry || dest.path() == "/" {
+        return false;
+    }
+    let from = entry.path().trim_end_matches('/');
+    let to = dest.path().trim_end_matches('/');
+    if to.strip_prefix(from).is_some_and(|suffix| suffix.starts_with('/')) {
+        return true;
+    }
+    // Sibling files only, not an arbitrary sibling directory or home page.
+    let Some((parent, file)) = from.rsplit_once('/') else { return false; };
+    let Some((target_parent, target_file)) = to.rsplit_once('/') else { return false; };
+    !entry.path().ends_with('/') && !dest.path().ends_with('/')
+        && file.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && matches!(ext, "html" | "htm"))
+        && target_file.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && matches!(ext, "html" | "htm"))
+        && parent == target_parent
+        && from != to
+}
+
+/// Exact user labels may include a generic document-type suffix which the
+/// anchor omits. Treat all matching forms as one equivalence class; conflicting
+/// targets still fail closed, including offscreen matches.
+fn research_link_label_matches(requested: &str, observed: &str) -> bool {
+    let requested = normalized(requested);
+    let observed = normalized(observed);
+    // Numbered documentation tables of contents often prepend a section
+    // ordinal, such as "1. Naming" or "2.3. Configuration". No general
+    // substring matching: the remainder must still equal the requested label.
+    let without_ordinal = observed.split_once(' ').and_then(|(prefix, rest)| {
+        let ordinal = prefix.strip_suffix('.')?;
+        (!ordinal.is_empty()
+            && ordinal.len() <= 16
+            && ordinal.split('.').all(|part| !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())))
+            .then_some(rest)
+    }).unwrap_or(&observed);
+    let matches = |label: &str| {
+        requested == label
+            || requested.strip_suffix(" documentation").is_some_and(|base| {
+                base.len() >= 3 && base == label
+            })
+    };
+    matches(&observed) || matches(without_ordinal)
+}
+
 /// Equivalent observed anchors are admissible only if all matching controls
 /// have one identical safe destination. The dispatch path independently checks
 /// the unredacted live hrefs; snapshots alone cannot prove URL equivalence.
@@ -635,7 +681,7 @@ fn research_link_candidates(
     for node in page
         .interactive_nodes
         .iter()
-        .filter(|n| n.tag.eq_ignore_ascii_case("a") && normalized(&n.label) == normalized(&label))
+        .filter(|n| n.tag.eq_ignore_ascii_case("a") && research_link_label_matches(&label, &n.label))
     {
         if !super::browser_skills::public_control(node)
             || !super::workflow::public_link_label(&node.label)
@@ -649,7 +695,7 @@ fn research_link_candidates(
             return None;
         }
         let dest = super::workflow::workflow_public_url(node.href.as_deref()?).ok()?;
-        if dest.origin() != actual.origin()
+        if !research_link_path_allowed(&entry, &dest)
             || dest == actual
             || destination
                 .as_ref()
@@ -671,8 +717,7 @@ fn research_link_candidates(
             element_label: node.label.clone(),
             is_submit: false,
         };
-        if super::action_intelligence::outside_requested_source_page(goal, page, &action)
-            || super::action_intelligence::irrelevant_control(goal, page, &action)
+        if super::action_intelligence::irrelevant_control(goal, page, &action)
         {
             return None;
         }
@@ -719,7 +764,7 @@ pub fn research_link_reveal_scroll(goal: &str, page: &DomSnapshot) -> Option<Bro
     for node in page
         .interactive_nodes
         .iter()
-        .filter(|n| n.tag.eq_ignore_ascii_case("a") && normalized(&n.label) == normalized(&label))
+        .filter(|n| n.tag.eq_ignore_ascii_case("a") && research_link_label_matches(&label, &n.label))
     {
         matched = true;
         if !super::browser_skills::public_control(node)
@@ -734,7 +779,7 @@ pub fn research_link_reveal_scroll(goal: &str, page: &DomSnapshot) -> Option<Bro
             return None;
         }
         let dest = super::workflow::workflow_public_url(node.href.as_deref()?).ok()?;
-        if dest.origin() != actual.origin()
+        if !research_link_path_allowed(&entry, &dest)
             || dest == actual
             || destination
                 .as_ref()
@@ -748,8 +793,7 @@ pub fn research_link_reveal_scroll(goal: &str, page: &DomSnapshot) -> Option<Bro
             element_label: node.label.clone(),
             is_submit: false,
         };
-        if super::action_intelligence::outside_requested_source_page(goal, page, &action)
-            || super::action_intelligence::irrelevant_control(goal, page, &action)
+        if super::action_intelligence::irrelevant_control(goal, page, &action)
         {
             return None;
         }
@@ -6360,6 +6404,49 @@ mod named_research_link_receipt_tests {
                 "must reject: {goal}"
             );
         }
+    }
+
+    #[test]
+    fn index_file_named_link_accepts_only_observed_same_directory_document() {
+        let goal = "Visit https://example.org/docs/index.html, open the Images documentation link, and report what the guide is for. Cite a supporting passage.";
+        let mut before = entry();
+        before.origin = "https://example.org/docs/index.html".into();
+        let target = "https://example.org/docs/images.html";
+        before.interactive_nodes[0].href = Some(target.into());
+        let (click, resolved) = research_link_candidate(goal, &before).expect("named sibling document");
+        assert_eq!(resolved, target);
+        let mut numbered = before.clone();
+        numbered.interactive_nodes[0].label = "1.2. Images".into();
+        assert!(research_link_candidate(goal, &numbered).is_some());
+        numbered.interactive_nodes[0].label = "Other Images".into();
+        assert!(research_link_candidate(goal, &numbered).is_none());
+        assert!(!super::super::action_intelligence::outside_requested_source_page(goal, &before, &click));
+        assert!(super::super::action_intelligence::outside_requested_source_page(goal, &before, &BrowserAction::Navigate { url: target.into() }));
+        let mut after = destination();
+        after.origin = target.into();
+        let receipt = ResearchLinkReceipt::confirm(goal, &before, &after, &click).expect("actual destination");
+        assert_eq!(receipt.target(), target);
+        let sources = vec![src(&before), src(&after)];
+        assert!(receipt.source(goal, &after, &sources).is_some());
+        assert!(receipt.source(goal, &before, &sources).is_none());
+        for unsafe_target in [
+            "https://example.org/other/images.html",
+            "https://evil.example/docs/images.html",
+            "https://example.org/docs/login.html?token=abc",
+            "https://example.org/docs/images.html#different",
+            "https://example.org/",
+        ] {
+            let mut changed = before.clone();
+            changed.interactive_nodes[0].href = Some(unsafe_target.into());
+            assert!(research_link_candidate(goal, &changed).is_none(), "{unsafe_target}");
+        }
+        let mut ambiguous = before.clone();
+        let mut second = ambiguous.interactive_nodes[0].clone();
+        second.node_id = "other".into();
+        second.label = "Images documentation".into();
+        second.href = Some("https://example.org/docs/other.html".into());
+        ambiguous.interactive_nodes.push(second);
+        assert!(research_link_candidate(goal, &ambiguous).is_none());
     }
 
     #[test]
