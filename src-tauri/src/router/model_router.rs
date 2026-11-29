@@ -1196,6 +1196,20 @@ User text: <text>{}</text>"#,
                 return json!({"type":"object","additionalProperties":false,"properties":properties,"required":required});
             }
         }
+        if system == semantic_evidence_review::LINKED_SYSTEM {
+            // Permit either verdict. Grammar constrains shape only; it cannot
+            // force an approval or replace independent semantic validation.
+            let payload: serde_json::Value = serde_json::from_str(user).unwrap_or_default();
+            let ids: Vec<String> = payload["findings_untrusted"].as_array().into_iter().flatten()
+                .filter_map(|f| f["id"].as_str().map(str::to_owned)).take(12).collect();
+            if !ids.is_empty() {
+                return json!({"type":"object","additionalProperties":false,
+                    "required":["verdict","relevant_ids","missing"],"properties":{
+                    "verdict":{"type":"string","enum":["supported","insufficient"]},
+                    "relevant_ids":{"type":"array","items":{"type":"string","enum":ids},"minItems":0,"maxItems":ids.len(),"uniqueItems":true},
+                    "missing":{"type":"array","items":{"type":"string","maxLength":240},"maxItems":12}}});
+            }
+        }
         if system == crate::lucia_prompts::PASSAGE_SELECTOR_SYSTEM {
             let payload: serde_json::Value = serde_json::from_str(user).unwrap_or_default();
             let ids: Vec<String> = payload["candidates"]
@@ -2003,20 +2017,42 @@ User text: <text>{}</text>"#,
                     .map_err(anyhow::Error::msg)?
             }
         };
-        let payload = semantic_evidence_review::payload(goal, false, sources, &report)?;
-        let payload=serde_json::json!({"native_navigation_receipt":{"entry":receipt.entry(),"destination":receipt.target()},
-            "review":serde_json::from_str::<serde_json::Value>(&payload)?}).to_string();
+        let payload = semantic_evidence_review::linked_payload(goal, receipt, source, &report)?;
         let reviewer = self
             .local_reasoner(&source.url)
             .or_else(|| self.local_supervisor(&source.url))
             .unwrap_or_else(|| self.clone());
         let raw = tokio::time::timeout(
             Duration::from_secs(45),
-            reviewer.model_structured_response(semantic_evidence_review::SYSTEM, &payload, creds),
+            reviewer.model_structured_response(semantic_evidence_review::LINKED_SYSTEM, &payload, creds),
         )
         .await??;
-        semantic_evidence_review::validate(&raw, report.findings.len())?;
-        Ok(report)
+        match semantic_evidence_review::validate(&raw, report.findings.len()) {
+            Ok(()) => Ok(report),
+            Err(error) => {
+                // Only retry a distinct immutable source passage, never ask
+                // the reviewer to reverse a verdict on the same evidence.
+                let remaining: Vec<_> = candidates.iter()
+                    .filter(|c| !report.findings.iter().any(|f| f.quote == c.text))
+                    .cloned().collect();
+                if remaining.is_empty() { return Err(error); }
+                let mut retry = ev::linked_passage_payload(goal, sources, &remaining);
+                retry["retry_instruction"] = json!("The prior source passage did not pass independent review. Select a different directly answering passage from this unchanged source, or return no IDs. All factual constraints still apply.");
+                let repaired = tokio::time::timeout(Duration::from_secs(45), async {
+                    let raw = selector.model_structured_response(crate::lucia_prompts::PASSAGE_SELECTOR_SYSTEM,&retry.to_string(),creds).await?;
+                    let distinct = ev::linked_selection_report(goal, receipt, source, &remaining, &raw)
+                        .map_err(anyhow::Error::msg)?;
+                    let payload = semantic_evidence_review::linked_payload(goal,receipt,source,&distinct)?;
+                    let judgment = reviewer.model_structured_response(semantic_evidence_review::LINKED_SYSTEM,&payload,creds).await?;
+                    semantic_evidence_review::validate(&judgment,distinct.findings.len())?;
+                    Ok::<_,anyhow::Error>(distinct)
+                }).await;
+                match repaired {
+                    Ok(Ok(distinct)) => Ok(distinct),
+                    _ => Err(error),
+                }
+            }
+        }
     }
 
     async fn select_grounded_browser_evidence(
@@ -4932,6 +4968,19 @@ Interactive nodes JSON: {}"#,
                 assert_eq!(ModelRouter::validated_action_from_contract(&raw,&schema,&aliases).is_some(),allowed);
             }
         }
+    }
+
+    #[test]
+    fn linked_semantic_review_grammar_permits_rejection_and_binds_finding_ids() {
+        let payload=json!({"original_goal":"Read the requested guide and report the result",
+            "findings_untrusted":[{"id":"f1","quote":"An observed statement"}],
+            "native_navigation_receipt":{"entry":"https://example.org/","destination":"https://example.org/guide"}});
+        let schema=ModelRouter::structured_schema(semantic_evidence_review::LINKED_SYSTEM,&payload.to_string());
+        assert_eq!(schema["properties"]["verdict"]["enum"],json!(["supported","insufficient"]));
+        assert_eq!(schema["properties"]["relevant_ids"]["items"]["enum"],json!(["f1"]));
+        assert_eq!(schema["properties"]["relevant_ids"]["minItems"],0);
+        assert!(semantic_evidence_review::validate(r#"{"verdict":"insufficient","relevant_ids":[],"missing":["answer"]}"#,1).is_err());
+        assert!(semantic_evidence_review::validate(r#"{"verdict":"supported","relevant_ids":["f2"],"missing":[]}"#,1).is_err());
     }
 
     #[test]
