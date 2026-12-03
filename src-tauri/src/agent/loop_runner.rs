@@ -2025,6 +2025,26 @@ async fn execute_gated_action(
     }
 }
 
+/// Whether this action leaves the run treating its current strategy as failed.
+/// A failed dispatch always counts. A successful dispatch that produced no
+/// *additional* objective effect counts only while completion is not yet
+/// satisfiable from the fresh observation; if completion requirements are
+/// already met, keep independent verification eligible instead. Dispatch
+/// success is never itself treated as completion.
+fn strategy_failed_after_action(
+    ok: bool,
+    progress_executed: bool,
+    completion_possible: bool,
+) -> bool {
+    if !ok {
+        true
+    } else if progress_executed {
+        false
+    } else {
+        !completion_possible
+    }
+}
+
 // A successful action or a model-generated summary is not a terminal receipt.
 fn final_completion_allowed(
     cancelled: bool,
@@ -8227,9 +8247,16 @@ async fn run_browser_loop(
         };
         // Dispatch success is not task progress. Treat a no-change outcome
         // as a failed strategy so recovery starts rather than repeating it.
-        if progress != "executed" {
-            last_action_failed = true;
-        }
+        // Exception: if the fresh post-action observation already satisfies
+        // every completion requirement, do not block independent verification
+        // merely because this action produced no *additional* objective
+        // change. Completion is still independently verified downstream;
+        // nothing here treats dispatch acknowledgement as success.
+        last_action_failed = strategy_failed_after_action(
+            ok,
+            progress == "executed",
+            orchestrator.can_complete(&snapshot).is_ok(),
+        );
         if ok && progress == "executed" {
             // Record only a model-routed action whose post-action observation
             // established objective progress. Dispatch acknowledgement alone
@@ -8834,6 +8861,21 @@ async fn run_browser_loop(
 #[cfg(test)]
 mod production_safety_tests {
     use super::*;
+
+    #[test]
+    fn no_change_outcome_blocks_strategy_unless_completion_already_satisfiable() {
+        // Failed dispatch always counts as a failed strategy.
+        assert!(strategy_failed_after_action(false, false, false));
+        assert!(strategy_failed_after_action(false, true, true));
+        // Successful dispatch with real progress never marks failure.
+        assert!(!strategy_failed_after_action(true, true, false));
+        assert!(!strategy_failed_after_action(true, true, true));
+        // Successful dispatch without additional objective effect counts as a
+        // failed strategy UNLESS completion requirements are already met from
+        // the fresh observation; completion is still verified independently.
+        assert!(strategy_failed_after_action(true, false, false));
+        assert!(!strategy_failed_after_action(true, false, true));
+    }
 
     #[test]
     fn exact_source_article_uses_one_source_verifier_but_comparisons_keep_two_source_gate() {
