@@ -19,6 +19,8 @@ $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $profile 'WebView2'
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9273 --remote-allow-origins=*'
 $env:LUCIA_CDP_PORT = '9273'
 New-Item -ItemType Directory -Force $env:APPDATA, $env:LOCALAPPDATA, $env:WEBVIEW2_USER_DATA_FOLDER | Out-Null
+. (Join-Path $root "scripts\maintenance\test-profile-storage.ps1")
+Initialize-BrowsphereTestStorage $profile
 
 $appProcess = $null
 try {
@@ -55,4 +57,5 @@ try {
     if ($appProcess) { Stop-Process -Id $appProcess.Id -Force -ErrorAction SilentlyContinue }
     Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
     Remove-Item Env:LUCIA_CDP_PORT -ErrorAction SilentlyContinue
+    Complete-BrowsphereTestStorage $profile $appProcess $root
 }

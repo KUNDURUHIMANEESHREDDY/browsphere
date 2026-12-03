@@ -12,7 +12,7 @@ if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyCon
 New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
 $runId = [guid]::NewGuid().ToString('N')
 $smokeExe = if ($ExecutablePath) { $releaseExe } else { Join-Path $artifactDir "Browsphere-Diagnostics-$runId.exe" }
-$localData = Join-Path $artifactDir "dashboard-localappdata-$runId"
+$localData = Join-Path $env:TEMP "browsphere-diagnostics-$runId"
 $previousLocalData = $env:LOCALAPPDATA
 $previousAppData = $env:APPDATA
 $previousWebViewData = $env:WEBVIEW2_USER_DATA_FOLDER
@@ -25,6 +25,8 @@ try {
     $roaming = Join-Path $localData 'Roaming'
     $webviewProfile = Join-Path $localData 'WebView2'
     New-Item -ItemType Directory -Force -Path $localData,$roaming,$webviewProfile | Out-Null
+    . (Join-Path $root "scripts\maintenance\test-profile-storage.ps1")
+    Initialize-BrowsphereTestStorage $localData
     $env:APPDATA = $roaming
     $env:LOCALAPPDATA = $localData
     $env:WEBVIEW2_USER_DATA_FOLDER = $webviewProfile
@@ -47,4 +49,5 @@ try {
     $env:LUCIA_DIAG_CDP_PORT = $previousTestPort
     if (-not $ExecutablePath) { Remove-Item -Force $smokeExe -ErrorAction SilentlyContinue }
     Remove-Item -Recurse -Force $localData -ErrorAction SilentlyContinue
+    if ((Test-Path -LiteralPath $localData) -and (Get-Command Complete-BrowsphereTestStorage -ErrorAction SilentlyContinue)) { Complete-BrowsphereTestStorage $localData $appProcess $root }
 }

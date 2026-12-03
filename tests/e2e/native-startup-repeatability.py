@@ -1,5 +1,6 @@
 import argparse, hashlib, json, os, socket, subprocess, tempfile, time, urllib.request
 from pathlib import Path
+from test_profile_storage import create_profile, finish_profile
 import psutil
 from playwright.sync_api import sync_playwright
 def wait(fn, limit=30):
@@ -27,7 +28,7 @@ def main():
     sites=["https://go.dev/doc/effective_go","https://www.sqlite.org/foreignkeys.html","https://docs.djangoproject.com/en/5.2/topics/testing/"]
     out={"exe_sha256":hashlib.sha256(exe.read_bytes()).hexdigest(),"trials":[]}
     for url in sites:
-        profile=Path(tempfile.mkdtemp(prefix="browsphere-startup-perf-"))
+        profile=create_profile("browsphere-startup-perf-")
         env=os.environ.copy()
         for key,name in [("APPDATA","Roaming"),("LOCALAPPDATA","Local"),("WEBVIEW2_USER_DATA_FOLDER","WebView2")]:
             folder=profile/name;folder.mkdir();env[key]=str(folder)
@@ -76,6 +77,7 @@ def main():
                     p.terminate()
                     try:p.wait(5)
                     except subprocess.TimeoutExpired:p.kill();p.wait()
+                finish_profile(profile)
                 out["trials"].append(rec)
                 report.write_text(json.dumps(out,indent=2),encoding="utf-8")
                 print(json.dumps(rec),flush=True)

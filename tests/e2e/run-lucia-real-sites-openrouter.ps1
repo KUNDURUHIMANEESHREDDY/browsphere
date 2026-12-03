@@ -46,6 +46,8 @@ if (-not $ExecutablePath) { $ExecutablePath = Join-Path $root 'target\release\br
 if (-not (Test-Path $ExecutablePath)) { throw "Native Browsphere release build missing" }
 $profile = Join-Path $env:TEMP ('browsphere-openrouter-real-sites-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force (Join-Path $profile 'Roaming'),(Join-Path $profile 'Local'),(Join-Path $profile 'WebView2') | Out-Null
+. (Join-Path $root "scripts\maintenance\test-profile-storage.ps1")
+Initialize-BrowsphereTestStorage $profile
 
 $names = @('APPDATA','LOCALAPPDATA','WEBVIEW2_USER_DATA_FOLDER','WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','LUCIA_CDP_PORT','LUCIA_TEST_CLOUD_ENDPOINT','LUCIA_TEST_CLOUD_MODEL','LUCIA_REAL_SITE','LUCIA_REAL_REPEATS')
 $previous = @{}
@@ -89,4 +91,5 @@ try {
     }
     Remove-Item Env:LUCIA_CLOUD_PROBE_ONLY -ErrorAction SilentlyContinue
     Write-Host 'Closed isolated OpenRouter native test app'
+    Complete-BrowsphereTestStorage $profile $app $root
 }

@@ -9,6 +9,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from test_profile_storage import create_profile, finish_profile
 
 import psutil
 from playwright.sync_api import sync_playwright
@@ -60,7 +61,7 @@ def isolated_renderers(profile):
 def run():
     if not EXE.is_file():
         raise FileNotFoundError(EXE)
-    profile = Path(tempfile.mkdtemp(prefix="browsphere-crash-recovery-"))
+    profile = create_profile("browsphere-crash-recovery-")
     roaming, local, webview = (profile / "Roaming", profile / "Local", profile / "WebView2")
     for folder in (roaming, local, webview):
         folder.mkdir()
@@ -163,6 +164,7 @@ def run():
         if passed:
             shutil.rmtree(profile, ignore_errors=True)
         else:
+            finish_profile(profile)
             print(f"CRASH_DIAGNOSTICS_RETAINED={profile}", flush=True)
 
 

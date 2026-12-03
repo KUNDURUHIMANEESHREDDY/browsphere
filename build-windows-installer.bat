@@ -8,6 +8,15 @@ echo.
 
 set "ROOT_DIR=%~dp0"
 
+rem Best-effort stale cache retention; never blocks a valid build.
+where python >nul 2>nul
+if not errorlevel 1 (
+    python "%ROOT_DIR%scripts\maintenance\storage-retention.py" --build --apply
+    if errorlevel 1 echo [WARN] Storage retention deferred; existing artifacts kept.
+) else (
+    echo [WARN] Python unavailable; storage retention skipped.
+)
+
 where cargo >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] Rust cargo not found in PATH. Install from https://rustup.rs/

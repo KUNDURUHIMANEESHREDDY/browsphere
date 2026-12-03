@@ -13,6 +13,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from test_profile_storage import create_profile, finish_profile
 
 from playwright.sync_api import sync_playwright
 
@@ -62,7 +63,7 @@ def run():
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
-    profile = Path(tempfile.mkdtemp(prefix="browsphere-toolbar-"))
+    profile = create_profile("browsphere-toolbar-")
     env = os.environ.copy()
     for key, name in [("APPDATA", "Roaming"), ("LOCALAPPDATA", "Local"),
                       ("WEBVIEW2_USER_DATA_FOLDER", "WebView2")]:
@@ -174,6 +175,7 @@ def run():
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+            finish_profile(profile)
 
 
 if __name__ == "__main__":

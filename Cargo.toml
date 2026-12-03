@@ -1,3 +1,13 @@
 [workspace]
 resolver = "2"
 members = ["src-tauri"]
+
+# Keep local debug/test artifacts smaller even for plain cargo commands.
+# Line tables retain useful backtraces; incremental caches are disabled.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.test]
+debug = "line-tables-only"
+incremental = false

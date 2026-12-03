@@ -54,6 +54,8 @@ $env:LUCIA_MODEL_PORT = "$ModelPort"
 $env:LUCIA_FIXTURE_PORT = "$FixturePort"
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$CdpPort --remote-allow-origins=*"
 New-Item -ItemType Directory -Force $env:APPDATA, $env:LOCALAPPDATA, $env:WEBVIEW2_USER_DATA_FOLDER | Out-Null
+. (Join-Path $root "scripts\maintenance\test-profile-storage.ps1")
+Initialize-BrowsphereTestStorage $profile
 
 $modelProcess = $null
 $stagehandProcess = $null
@@ -371,4 +373,5 @@ try {
     # Test profiles are disposable. An active WebView2 child may still hold a
     # file briefly after the host exits; never force-stop unrelated processes.
     Remove-Item -LiteralPath $profile -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $profile) { Complete-BrowsphereTestStorage $profile $appProcess $root }
 }

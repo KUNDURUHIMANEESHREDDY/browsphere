@@ -99,6 +99,8 @@ foreach($case in $cases){
     New-Item -ItemType Directory -Force $logDirectory | Out-Null
     $logFile=Join-Path $logDirectory ("unfamiliar-$($case.name)-$run.log")
     New-Item -ItemType Directory -Force (Join-Path $profile 'Roaming'),(Join-Path $profile 'Local'),(Join-Path $profile 'WebView2') | Out-Null
+    . (Join-Path $root "scripts\maintenance\test-profile-storage.ps1")
+    Initialize-BrowsphereTestStorage $profile
     $started=Get-Date
     $app=$null
     $exitCode=-1
@@ -178,6 +180,7 @@ foreach($case in $cases){
       }
       # The disposable profile is never re-used; cleanup is best-effort.
       Remove-Item -LiteralPath $profile -Force -Recurse -ErrorAction SilentlyContinue
+      if (Test-Path -LiteralPath $profile) { Complete-BrowsphereTestStorage $profile $app $root }
     }
     $raw=if(Test-Path $logFile){Get-Content -Raw $logFile}else{''}
     $resultLine=@($raw -split "\r?\n" | Where-Object {$_ -match '^ORCHESTRATOR_RESULT '}) | Select-Object -Last 1

@@ -23,6 +23,8 @@ if ($UseSavedCloud) {
 }
 $profile = Join-Path $env:TEMP ("browsphere-cross-site-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force (Join-Path $profile "Roaming"),(Join-Path $profile "Local"),(Join-Path $profile "WebView2") | Out-Null
+. (Join-Path $root "scripts\maintenance\test-profile-storage.ps1")
+Initialize-BrowsphereTestStorage $profile
 # Explicit authenticated search benchmark: copy only the exact approved tool
 # metadata, never a credential, cookie, or personal browser profile.
 if ($env:LUCIA_TEST_APPROVED_EXA -eq "1") {
@@ -85,4 +87,5 @@ try {
     Remove-Item Env:LUCIA_TEST_CLOUD_ENDPOINT -ErrorAction SilentlyContinue
     Remove-Item Env:LUCIA_TEST_CLOUD_MODEL -ErrorAction SilentlyContinue
     Write-Host "Closed isolated Browsphere test instance"
+    Complete-BrowsphereTestStorage $profile $app $root
 }

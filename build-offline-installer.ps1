@@ -1,6 +1,11 @@
 param([switch]$SkipAppBuild)
 $ErrorActionPreference = 'Stop'
 $repo = $PSScriptRoot
+# Best-effort maintenance before compilation; never remove release payloads.
+try {
+    & python (Join-Path $repo 'scripts\maintenance\storage-retention.py') --build --apply
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Storage retention deferred' }
+} catch { Write-Warning "Storage retention deferred: $_" }
 $payload = Join-Path $repo 'src-tauri\bundled-ai'
 $dest = Join-Path $repo 'dist\Browsphere-Offline'
 if (-not (Test-Path (Join-Path $payload 'runtime\ollama.exe'))) { throw 'Run prepare-bundled-runtime.ps1 first' }

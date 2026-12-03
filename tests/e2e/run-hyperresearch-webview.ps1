@@ -27,6 +27,8 @@ $env:LUCIA_MODEL_PORT="$ModelPort"
 $env:LUCIA_FIXTURE_PORT="$FixturePort"
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=$CdpPort --remote-allow-origins=*"
 New-Item -ItemType Directory -Force $env:APPDATA,$env:LOCALAPPDATA,$env:WEBVIEW2_USER_DATA_FOLDER | Out-Null
+. (Join-Path $root "scripts\maintenance\test-profile-storage.ps1")
+Initialize-BrowsphereTestStorage $profile
 $vault=Join-Path $profile 'SyntheticPublicVault'
 $bridgeOut=Join-Path $profile 'bridge.stdout.log'
 $bridgeErr=Join-Path $profile 'bridge.stderr.log'
@@ -98,4 +100,5 @@ try {
         Remove-ItemProperty -Path $cdpPolicyPath -Name $cdpPolicyName -ErrorAction SilentlyContinue
     }
     Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
+    Complete-BrowsphereTestStorage $profile $app $root
 }

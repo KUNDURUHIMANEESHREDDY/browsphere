@@ -23,6 +23,11 @@ if ($UseSavedCloud) {
 }
 $profile = Join-Path $env:TEMP ("browsphere-cross-site-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force (Join-Path $profile "Roaming"),(Join-Path $profile "Local"),(Join-Path $profile "WebView2") | Out-Null
+. (Join-Path $root "scripts\maintenance\test-profile-storage.ps1")
+Initialize-BrowsphereTestStorage $profile
+$originalAppData = $env:APPDATA
+$originalLocalAppData = $env:LOCALAPPDATA
+$originalTemp = $env:TEMP
 # Explicit authenticated search benchmark: copy only the exact approved tool
 # metadata, never a credential, cookie, or personal browser profile.
 if ($env:LUCIA_TEST_APPROVED_EXA -eq "1") {
@@ -84,7 +89,13 @@ try {
     if ($compatExit -ne 0 -or $agentExit -ne 0) { exit 1 }
     Write-Host "CROSS_SITE_TESTS_PASSED"
 } finally {
-    if ($app) { Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue }
+    if ($app -and -not $app.HasExited) {
+        Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+        try { [void]$app.WaitForExit(5000) } catch {}
+    }
+    $env:APPDATA = $originalAppData
+    $env:LOCALAPPDATA = $originalLocalAppData
+    $env:TEMP = $originalTemp
     Remove-Item Env:BROWSPHERE_E2E_CDP -ErrorAction SilentlyContinue
     Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
     Remove-Item Env:WEBVIEW2_USER_DATA_FOLDER -ErrorAction SilentlyContinue
@@ -92,5 +103,6 @@ try {
     Remove-Item Env:LUCIA_ONLY_PYTHON_TUTORIAL -ErrorAction SilentlyContinue
     Remove-Item Env:LUCIA_TEST_CLOUD_ENDPOINT -ErrorAction SilentlyContinue
     Remove-Item Env:LUCIA_TEST_CLOUD_MODEL -ErrorAction SilentlyContinue
+    Complete-BrowsphereTestStorage $profile $app $root
     Write-Host "Closed isolated Browsphere test instance"
 }

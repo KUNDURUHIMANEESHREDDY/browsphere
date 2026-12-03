@@ -53,3 +53,5 @@ __pycache__/
 /_local_consolidation_20261128/
 **/node_modules/
 **/.venv/
+
+/artifacts/.storage-retention.lock

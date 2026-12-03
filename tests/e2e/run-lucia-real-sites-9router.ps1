@@ -14,6 +14,8 @@ if (-not $ExecutablePath) { $ExecutablePath = Join-Path $root "target\release\br
 if (-not (Test-Path $ExecutablePath)) { throw "Native Browsphere release build missing" }
 $profile = Join-Path $env:TEMP ("browsphere-hy4-real-sites-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force (Join-Path $profile "Roaming"),(Join-Path $profile "Local"),(Join-Path $profile "WebView2") | Out-Null
+. (Join-Path $root "scripts\maintenance\test-profile-storage.ps1")
+Initialize-BrowsphereTestStorage $profile
 $env:APPDATA = Join-Path $profile "Roaming"
 $env:LOCALAPPDATA = Join-Path $profile "Local"
 $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $profile "WebView2"
@@ -53,4 +55,5 @@ try {
     Remove-Item Env:LUCIA_TEST_CLOUD_ENDPOINT -ErrorAction SilentlyContinue
     Remove-Item Env:LUCIA_TEST_CLOUD_MODEL -ErrorAction SilentlyContinue
     Write-Host "Closed isolated native test app"
+    Complete-BrowsphereTestStorage $profile $app $root
 }
