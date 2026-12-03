@@ -1,6 +1,6 @@
 """Conservative local retention. No release, model, source or evidence deletion."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import json
 import os
 from pathlib import Path
@@ -20,6 +20,9 @@ CACHES = (
 )
 PROFILE = re.compile(r"^(?:browsphere|lucia)-[a-z0-9-]+-[0-9a-f]{32}$", re.I)
 ROOT = Path(__file__).absolute().parents[2]
+# Cargo 1.99 host-profile lock order. Never remove the lock files or directory.
+CARGO_LOCKS = (".cargo-build-lock", ".cargo-lock", ".cargo-artifact-lock")
+CARGO_CACHE_ENTRIES = (".fingerprint", "build", "deps", "examples", "incremental")
 
 
 def linked(path):
@@ -59,6 +62,60 @@ def maintenance_lock(root=ROOT):
         finally:
             lock.seek(0)
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+@contextmanager
+def cargo_debug_lock(debug):
+    """Coordinate with native Cargo, without a PATH shim or compiler wrapper.
+
+    Missing/unknown layouts are intentionally not pruned. The lock files
+    remain in place, so blocked Cargo processes keep the same lock identity.
+    """
+    if os.name != "nt" or not debug.is_dir() or not safe_path(debug):
+        raise RuntimeError("Expected a plain Windows Cargo debug directory")
+    import msvcrt
+    with ExitStack() as stack:
+        for name in CARGO_LOCKS:
+            path = debug / name
+            if not path.is_file() or not safe_path(path):
+                raise RuntimeError(f"Missing or unsafe Cargo lock: {name}")
+            handle = stack.enter_context(path.open("r+b"))
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise RuntimeError(f"Native Cargo lock busy: {name}") from exc
+            def unlock(f=handle):
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            stack.callback(unlock)
+        yield
+
+
+def prune_debug_caches(debug, expected, guard, tracked_check):
+    """Only prune known cache entries under the native Cargo lock."""
+    with cargo_debug_lock(debug):
+        if inventory(debug) != expected:
+            raise ValueError("Debug changed during lock acquisition")
+        guard()
+        tracked_check(debug)
+        removed = 0
+        for name in CARGO_CACHE_ENTRIES:
+            path = debug / name
+            if not path.exists():
+                continue
+            if not safe_path(path):
+                raise ValueError(f"Unsafe Cargo cache: {name}")
+            if path.is_dir():
+                size, _ = inventory(path)
+                shutil.rmtree(path)
+            elif path.is_file():
+                size = path.stat().st_size
+                path.unlink()
+            else:
+                raise ValueError(f"Unexpected cache entry: {name}")
+            removed += size
+        return removed
 
 
 def inventory(path):
@@ -192,8 +249,10 @@ def apply_plan(actions, root, guard, tracked_check):
             tracked_check(path)
             if path == root / "target" / "debug":
                 guard()
-            shutil.rmtree(path)
-            removed += size
+                removed += prune_debug_caches(path, (size, newest), guard, tracked_check)
+            else:
+                shutil.rmtree(path)
+                removed += size
         except (OSError, ValueError, RuntimeError) as exc:
             errors.append(f"{path}: {exc}")
     return removed, errors
@@ -214,7 +273,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="Actually remove eligible caches")
     parser.add_argument("--build", action="store_true", help="Also enforce stale debug-build budget")
-    parser.add_argument("--prune-debug", action="store_true", help="Explicitly prune stale debug output only while all Cargo workflows are idle")
+    parser.add_argument("--prune-debug", action="store_true", help="Explicitly prune stale debug caches with native Cargo locks; keep all workflows idle")
     parser.add_argument("--debug-budget-gib", type=float, default=12)
     parser.add_argument("--min-age-days", type=float, default=7)
     parser.add_argument("--profile", type=Path, help="Only clean an owned, completed TEMP test profile")

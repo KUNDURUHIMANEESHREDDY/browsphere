@@ -62,12 +62,20 @@ zero child exit code is not independent proof of agent task completion.
 Plain Cargo is not intercepted or replaced. Workspace dev/test profiles use
 line-table debug info and disable incremental compilation to reduce build
 storage, at the cost of less debugger detail and slower incremental rebuilds.
-Automatic maintenance never recursively removes the shared debug target,
-because raw Cargo can start after a process check. The 12 GiB budget is an
-advisory threshold. For intentional removal, stop all builds/tests first,
-preview with --build, then explicitly opt in:
+Automatic maintenance never recursively removes the shared debug target.
+The 12 GiB budget is advisory. Explicit pruning takes Cargo's native
+Windows host-debug locks in Cargo's own order and deletes only its known
+cache entries, retaining lock files, the debug directory, top-level
+executables and unrelated evidence. If a lock is missing or busy, cleanup
+fails closed. This guards ordinary Cargo build/check/test contention on
+the default layout; custom target/build directories are not pruned.
+Cargo's full-directory clean does not necessarily acquire these locks.
+Do not run full cargo clean or other external filesystem mutations
+concurrently. For intentional pruning, stop all builds/tests, preview
+with --build, then explicitly opt in:
 
     python scripts/maintenance/storage-retention.py --build --apply --prune-debug
 
-Managed commands still serialize with maintenance. No machine-global Cargo
+Managed commands still serialize with maintenance. Native locking is
+not a mandatory wrapper for every raw Cargo command. No machine-global Cargo
 shim, system PATH changes, or scheduled task is installed.

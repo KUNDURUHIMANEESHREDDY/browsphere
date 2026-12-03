@@ -31,7 +31,9 @@ class RetentionTests(unittest.TestCase):
         self.debug = self.root / "target/debug"
         self.debug.mkdir(parents=True)
         (self.debug / "deps").write_bytes(b"debug")
-        for p in (self.cache, self.data, self.debug, self.debug / "deps"):
+        for name in retention.CARGO_LOCKS:
+            (self.debug / name).touch()
+        for p in (self.cache, self.data, self.debug, self.debug / "deps", *(self.debug / n for n in retention.CARGO_LOCKS)):
             old = self.now - 8 * retention.DAY
             os.utime(p, (old, old))
         for name in ("dist", "target/release", "src-tauri/bundled-ai"):
@@ -60,7 +62,9 @@ class RetentionTests(unittest.TestCase):
         (self.root / "src-tauri").mkdir(exist_ok=True)
         with patch.object(retention, "ROOT", self.root), patch.object(retention, "process_guard"), patch.object(retention, "ensure_untracked"), redirect_stdout(io.StringIO()):
             self.assertEqual(retention.main(["--build", "--apply", "--prune-debug", "--debug-budget-gib", "0.000000001"]), 0)
-        self.assertFalse(self.debug.exists())
+        self.assertTrue(self.debug.exists())
+        self.assertFalse((self.debug / "deps").exists())
+        self.assertTrue(all((self.debug / name).exists() for name in retention.CARGO_LOCKS))
         self.assertTrue(self.evidence.exists())
 
     def test_archive_scope(self):
@@ -105,7 +109,9 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(removed, 10)
         self.assertEqual(errors, [])
         self.assertFalse(self.cache.exists())
-        self.assertFalse(self.debug.exists())
+        self.assertTrue(self.debug.exists())
+        self.assertFalse((self.debug / "deps").exists())
+        self.assertTrue(all((self.debug / name).exists() for name in retention.CARGO_LOCKS))
         for p in (self.evidence, self.root / "dist/keep", self.root / "target/release/keep",
                   self.root / "src-tauri/bundled-ai/keep"):
             self.assertTrue(p.exists())
@@ -135,6 +141,30 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(removed, 5)
         self.assertTrue(errors)
         self.assertTrue(self.debug.exists())
+
+    def test_missing_native_lock_refuses_cleanup(self):
+        (self.debug / retention.CARGO_LOCKS[0]).unlink()
+        actions, _ = self.plan(build=True)
+        # Directory mtime changed; make it eligible again.
+        old = self.now - 8 * retention.DAY
+        os.utime(self.debug, (old, old))
+        actions, _ = self.plan(build=True)
+        removed, errors = retention.apply_plan(actions, self.root, lambda: None, lambda _: None)
+        self.assertEqual(removed, 5)
+        self.assertTrue(errors)
+        self.assertTrue((self.debug / "deps").exists())
+
+    def test_unknown_debug_content_preserved(self):
+        evidence = self.debug / "manual-evidence.txt"
+        evidence.write_text("keep")
+        old = self.now - 8 * retention.DAY
+        os.utime(evidence, (old, old))
+        os.utime(self.debug, (old, old))
+        actions, _ = self.plan(build=True)
+        removed, errors = retention.apply_plan(actions, self.root, lambda: None, lambda _: None)
+        self.assertEqual(removed, 10)
+        self.assertEqual(errors, [])
+        self.assertEqual(evidence.read_text(), "keep")
 
     def test_linked_cache_not_admitted(self):
         target = self.root / "outside"
